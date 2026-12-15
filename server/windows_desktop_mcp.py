@@ -1,0 +1,1844 @@
+#!/usr/bin/env python3
+"""
+Windows Desktop Control MCP Server v3.0 (stdio, JSON-RPC 2.0)
+100% /browser-grade Windows Desktop Automation:
+  - Live red border overlay + live status pill + click pulse rings (overlay.py)
+  - Persistent background PowerShell UIA worker (~40ms per query, zero cold-start)
+  - desktop_observe: Set-of-Mark (SoM) numbered screenshot + compact element table [1..N]
+  - desktop_batch: multi-step execution with click_ref, type_ref, click_text, hotkeys, scroll, wait
+  - desktop_extract_text: instant window text extraction (like innerText in /browser)
+  - Smooth cursor glide, notched WebView2/Electron scroll, DPI-aware coords, Unicode typing
+"""
+
+from __future__ import annotations
+
+import atexit
+import base64
+import ctypes
+from ctypes import wintypes
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import traceback
+from typing import Any
+
+from PIL import Image, ImageDraw, ImageGrab
+
+
+def _enable_dpi_awareness() -> None:
+    try:
+        ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+        return
+    except Exception:
+        pass
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        return
+    except Exception:
+        pass
+    try:
+        ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+
+_enable_dpi_awareness()
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+OVERLAY_SCRIPT = os.path.join(SCRIPT_DIR, "overlay.py")
+UIA_WORKER_SCRIPT = os.path.join(SCRIPT_DIR, "uia_worker.ps1")
+
+user32 = ctypes.windll.user32
+kernel32 = ctypes.windll.kernel32
+ULONG_PTR = ctypes.c_uint64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_uint32
+
+INPUT_MOUSE = 0
+INPUT_KEYBOARD = 1
+INPUT_HARDWARE = 2
+
+MOUSEEVENTF_MOVE = 0x0001
+MOUSEEVENTF_LEFTDOWN = 0x0002
+MOUSEEVENTF_LEFTUP = 0x0004
+MOUSEEVENTF_RIGHTDOWN = 0x0008
+MOUSEEVENTF_RIGHTUP = 0x0010
+MOUSEEVENTF_MIDDLEDOWN = 0x0020
+MOUSEEVENTF_MIDDLEUP = 0x0040
+MOUSEEVENTF_WHEEL = 0x0800
+MOUSEEVENTF_HWHEEL = 0x1000
+MOUSEEVENTF_MOVE_NOCOALESCE = 0x2000
+MOUSEEVENTF_VIRTUALDESK = 0x4000
+MOUSEEVENTF_ABSOLUTE = 0x8000
+WHEEL_DELTA = 120
+
+KEYEVENTF_EXTENDEDKEY = 0x0001
+KEYEVENTF_KEYUP = 0x0002
+KEYEVENTF_UNICODE = 0x0004
+KEYEVENTF_SCANCODE = 0x0008
+MAPVK_VK_TO_VSC = 0
+
+SW_RESTORE = 9
+SW_SHOW = 5
+CF_UNICODETEXT = 13
+GMEM_MOVEABLE = 0x0002
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
+
+class MOUSEINPUT(ctypes.Structure):
+    _fields_ = [
+        ("dx", wintypes.LONG),
+        ("dy", wintypes.LONG),
+        ("mouseData", wintypes.DWORD),
+        ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ULONG_PTR),
+    ]
+
+
+class KEYBDINPUT(ctypes.Structure):
+    _fields_ = [
+        ("wVk", wintypes.WORD),
+        ("wScan", wintypes.WORD),
+        ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ULONG_PTR),
+    ]
+
+
+class HARDWAREINPUT(ctypes.Structure):
+    _fields_ = [
+        ("uMsg", wintypes.DWORD),
+        ("wParamL", wintypes.WORD),
+        ("wParamH", wintypes.WORD),
+    ]
+
+
+class _INPUT_UNION(ctypes.Union):
+    _fields_ = [
+        ("mi", MOUSEINPUT),
+        ("ki", KEYBDINPUT),
+        ("hi", HARDWAREINPUT),
+    ]
+
+
+class INPUT(ctypes.Structure):
+    _anonymous_ = ("_u",)
+    _fields_ = [
+        ("type", wintypes.DWORD),
+        ("_u", _INPUT_UNION),
+    ]
+
+
+class POINT(ctypes.Structure):
+    _fields_ = [("x", wintypes.LONG), ("y", wintypes.LONG)]
+
+
+class RECT(ctypes.Structure):
+    _fields_ = [
+        ("left", wintypes.LONG),
+        ("top", wintypes.LONG),
+        ("right", wintypes.LONG),
+        ("bottom", wintypes.LONG),
+    ]
+
+
+user32.SendInput.argtypes = (wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int)
+user32.SendInput.restype = wintypes.UINT
+user32.MapVirtualKeyW.argtypes = (wintypes.UINT, wintypes.UINT)
+user32.MapVirtualKeyW.restype = wintypes.UINT
+user32.GetAsyncKeyState.argtypes = (ctypes.c_int,)
+user32.GetAsyncKeyState.restype = ctypes.c_short
+user32.GetForegroundWindow.argtypes = ()
+user32.GetForegroundWindow.restype = wintypes.HWND
+user32.IsWindowVisible.argtypes = (wintypes.HWND,)
+user32.IsWindowVisible.restype = wintypes.BOOL
+user32.IsIconic.argtypes = (wintypes.HWND,)
+user32.IsIconic.restype = wintypes.BOOL
+user32.GetWindowTextLengthW.argtypes = (wintypes.HWND,)
+user32.GetWindowTextLengthW.restype = ctypes.c_int
+user32.GetWindowTextW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
+user32.GetWindowTextW.restype = ctypes.c_int
+user32.GetWindowRect.argtypes = (wintypes.HWND, ctypes.POINTER(RECT))
+user32.GetWindowRect.restype = wintypes.BOOL
+user32.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
+user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+user32.ShowWindow.argtypes = (wintypes.HWND, ctypes.c_int)
+user32.ShowWindow.restype = wintypes.BOOL
+user32.BringWindowToTop.argtypes = (wintypes.HWND,)
+user32.BringWindowToTop.restype = wintypes.BOOL
+user32.SetForegroundWindow.argtypes = (wintypes.HWND,)
+user32.SetForegroundWindow.restype = wintypes.BOOL
+user32.AttachThreadInput.argtypes = (wintypes.DWORD, wintypes.DWORD, wintypes.BOOL)
+user32.AttachThreadInput.restype = wintypes.BOOL
+user32.SetCursorPos.argtypes = (ctypes.c_int, ctypes.c_int)
+user32.SetCursorPos.restype = wintypes.BOOL
+user32.GetCursorPos.argtypes = (ctypes.POINTER(POINT),)
+user32.GetCursorPos.restype = wintypes.BOOL
+user32.OpenClipboard.argtypes = (wintypes.HWND,)
+user32.OpenClipboard.restype = wintypes.BOOL
+user32.CloseClipboard.argtypes = ()
+user32.CloseClipboard.restype = wintypes.BOOL
+user32.EmptyClipboard.argtypes = ()
+user32.EmptyClipboard.restype = wintypes.BOOL
+user32.GetClipboardData.argtypes = (wintypes.UINT,)
+user32.GetClipboardData.restype = wintypes.HANDLE
+user32.SetClipboardData.argtypes = (wintypes.UINT, wintypes.HANDLE)
+user32.SetClipboardData.restype = wintypes.HANDLE
+
+kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+kernel32.OpenProcess.restype = wintypes.HANDLE
+kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+kernel32.CloseHandle.restype = wintypes.BOOL
+kernel32.QueryFullProcessImageNameW.argtypes = (
+    wintypes.HANDLE,
+    wintypes.DWORD,
+    wintypes.LPWSTR,
+    ctypes.POINTER(wintypes.DWORD),
+)
+kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+kernel32.GetCurrentThreadId.argtypes = ()
+kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+kernel32.GlobalAlloc.argtypes = (wintypes.UINT, ctypes.c_size_t)
+kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
+kernel32.GlobalLock.argtypes = (wintypes.HGLOBAL,)
+kernel32.GlobalLock.restype = ctypes.c_void_p
+kernel32.GlobalUnlock.argtypes = (wintypes.HGLOBAL,)
+kernel32.GlobalUnlock.restype = wintypes.BOOL
+
+VK_MAP: dict[str, int] = {
+    "backspace": 0x08, "bs": 0x08,
+    "tab": 0x09,
+    "enter": 0x0D, "return": 0x0D,
+    "shift": 0x10, "lshift": 0xA0, "rshift": 0xA1,
+    "ctrl": 0x11, "control": 0x11, "lctrl": 0xA2, "rctrl": 0xA3,
+    "alt": 0x12, "menu": 0x12, "lalt": 0xA4, "ralt": 0xA5,
+    "pause": 0x13, "capslock": 0x14,
+    "esc": 0x1B, "escape": 0x1B, "space": 0x20,
+    "pageup": 0x21, "pgup": 0x21, "pagedown": 0x22, "pgdn": 0x22,
+    "end": 0x23, "home": 0x24,
+    "left": 0x25, "up": 0x26, "right": 0x27, "down": 0x28,
+    "printscreen": 0x2C, "prtsc": 0x2C,
+    "insert": 0x2D, "ins": 0x2D, "delete": 0x2E, "del": 0x2E,
+    "win": 0x5B, "windows": 0x5B, "lwin": 0x5B, "meta": 0x5B, "super": 0x5B, "cmd": 0x5B,
+    "rwin": 0x5C, "apps": 0x5D, "numlock": 0x90, "scrolllock": 0x91,
+    "volumemute": 0xAD, "mute": 0xAD, "volumedown": 0xAE, "volumeup": 0xAF,
+    "medianext": 0xB0, "mediaprev": 0xB1, "mediastop": 0xB2, "mediaplaypause": 0xB3,
+    ";": 0xBA, "semicolon": 0xBA, "=": 0xBB, "equals": 0xBB, "plus": 0xBB,
+    ",": 0xBC, "comma": 0xBC, "-": 0xBD, "minus": 0xBD, ".": 0xBE, "period": 0xBE,
+    "/": 0xBF, "slash": 0xBF, "`": 0xC0, "grave": 0xC0,
+    "[": 0xDB, "lbracket": 0xDB, "\\": 0xDC, "backslash": 0xDC,
+    "]": 0xDD, "rbracket": 0xDD, "'": 0xDE, "quote": 0xDE,
+}
+for _i in range(1, 25):
+    VK_MAP[f"f{_i}"] = 0x6F + _i
+for _c in "abcdefghijklmnopqrstuvwxyz":
+    VK_MAP[_c] = ord(_c.upper())
+for _d in "0123456789":
+    VK_MAP[_d] = ord(_d)
+
+EXTENDED_VKS = {
+    0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28,
+    0x2C, 0x2D, 0x2E, 0x5B, 0x5C, 0x5D, 0xA3, 0xA5,
+}
+
+
+# ---------------------------------------------------------------------------
+# Live Red Border Overlay Controller
+# ---------------------------------------------------------------------------
+class OverlayController:
+    def __init__(self) -> None:
+        self._proc: subprocess.Popen[str] | None = None
+
+    def _send(self, cmd: str) -> bool:
+        if self._proc is None or self._proc.poll() is not None or self._proc.stdin is None:
+            return False
+        try:
+            self._proc.stdin.write(cmd + "\n")
+            self._proc.stdin.flush()
+            return True
+        except Exception:
+            self.hide()
+            return False
+
+    def show(self, timeout_sec: float = 25.0, status: str = "") -> None:
+        if not os.path.exists(OVERLAY_SCRIPT):
+            return
+        if self._proc is not None and self._proc.poll() is None:
+            self._send(f"status {status}" if status else "ping")
+            return
+        try:
+            creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            label = f"● AI: {status}" if status else "● AI DESKTOP CONTROL"
+            self._proc = subprocess.Popen(
+                [sys.executable, "-u", OVERLAY_SCRIPT, "--border", "6", "--timeout", str(timeout_sec), "--label", label],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                encoding="utf-8",
+                creationflags=creation_flags,
+            )
+        except Exception:
+            self._proc = None
+
+    def status(self, text: str) -> None:
+        if self.is_active:
+            self._send(f"status {text}")
+
+    def pulse(self, sx: int, sy: int) -> None:
+        if self.is_active:
+            self._send(f"pulse {sx} {sy}")
+
+    def hide(self) -> None:
+        if self._proc is None:
+            return
+        proc = self._proc
+        self._proc = None
+        try:
+            if proc.poll() is None:
+                if proc.stdin:
+                    try:
+                        proc.stdin.write("quit\n")
+                        proc.stdin.flush()
+                        proc.stdin.close()
+                    except Exception:
+                        pass
+                try:
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    proc.terminate()
+        except Exception:
+            pass
+
+    @property
+    def is_active(self) -> bool:
+        return self._proc is not None and self._proc.poll() is None
+
+
+# ---------------------------------------------------------------------------
+# Persistent Fast UIA Worker (Zero PowerShell Cold-Start)
+# ---------------------------------------------------------------------------
+class UiaWorkerClient:
+    def __init__(self) -> None:
+        self._proc: subprocess.Popen[str] | None = None
+        self._lock = threading.Lock()
+
+    def _ensure_started(self) -> bool:
+        if self._proc is not None and self._proc.poll() is None:
+            return True
+        if not os.path.exists(UIA_WORKER_SCRIPT):
+            return False
+        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            self._proc = subprocess.Popen(
+                [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    UIA_WORKER_SCRIPT,
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                encoding="utf-8",
+                creationflags=creation_flags,
+            )
+            assert self._proc.stdout is not None
+            ready_line = self._proc.stdout.readline().strip()
+            return bool(ready_line)
+        except Exception:
+            self.stop()
+            return False
+
+    def query(self, payload: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            if not self._ensure_started():
+                return {"window": "", "count": 0, "nodes": [], "error": "UIA worker unavailable"}
+            assert self._proc is not None and self._proc.stdin is not None and self._proc.stdout is not None
+            try:
+                self._proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
+                self._proc.stdin.flush()
+                line = self._proc.stdout.readline().strip()
+                if not line:
+                    self.stop()
+                    return {"window": "", "count": 0, "nodes": []}
+                return json.loads(line)
+            except Exception as exc:
+                self.stop()
+                return {"window": "", "count": 0, "nodes": [], "error": str(exc)}
+
+    def stop(self) -> None:
+        if self._proc is None:
+            return
+        proc = self._proc
+        self._proc = None
+        try:
+            if proc.poll() is None:
+                if proc.stdin:
+                    try:
+                        proc.stdin.write('{"op":"quit"}\n')
+                        proc.stdin.flush()
+                        proc.stdin.close()
+                    except Exception:
+                        pass
+                try:
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    proc.terminate()
+        except Exception:
+            pass
+
+
+OVERLAY = OverlayController()
+UIA = UiaWorkerClient()
+atexit.register(OVERLAY.hide)
+atexit.register(UIA.stop)
+
+
+# ---------------------------------------------------------------------------
+# Coordinate, Screen, & Set-of-Mark State
+# ---------------------------------------------------------------------------
+class DesktopState:
+    def __init__(self) -> None:
+        self.origin_x: int = 0
+        self.origin_y: int = 0
+        self.screen_w: int = int(user32.GetSystemMetrics(0)) or 1920
+        self.screen_h: int = int(user32.GetSystemMetrics(1)) or 1080
+        self.img_w: int = min(1280, self.screen_w)
+        self.img_h: int = int(round(self.screen_h * (self.img_w / max(1, self.screen_w))))
+        self.temp_dir: str = os.path.join(tempfile.gettempdir(), "windows_desktop_mcp")
+        os.makedirs(self.temp_dir, exist_ok=True)
+        self.refs: dict[int, dict[str, Any]] = {}
+
+    def to_screen_coords(self, x: float, y: float, coord_space: str = "image") -> tuple[int, int]:
+        space = (coord_space or "image").lower()
+        if space == "screen":
+            return int(round(x)), int(round(y))
+        if space == "normalized":
+            sx = self.origin_x + (x / 1000.0) * self.screen_w
+            sy = self.origin_y + (y / 1000.0) * self.screen_h
+            return int(round(sx)), int(round(sy))
+        scale_x = self.screen_w / max(1, self.img_w)
+        scale_y = self.screen_h / max(1, self.img_h)
+        sx = self.origin_x + x * scale_x
+        sy = self.origin_y + y * scale_y
+        return int(round(sx)), int(round(sy))
+
+    def to_image_coords(self, sx: int, sy: int) -> tuple[int, int]:
+        ix = int(round((sx - self.origin_x) * (self.img_w / max(1, self.screen_w))))
+        iy = int(round((sy - self.origin_y) * (self.img_h / max(1, self.screen_h))))
+        return ix, iy
+
+
+STATE = DesktopState()
+
+
+# ---------------------------------------------------------------------------
+# Win32 Helpers
+# ---------------------------------------------------------------------------
+def _get_cursor_pos() -> tuple[int, int]:
+    pt = POINT()
+    user32.GetCursorPos(ctypes.byref(pt))
+    return int(pt.x), int(pt.y)
+
+
+def _move_mouse_abs(sx: int, sy: int) -> None:
+    """Move mouse via SendInput MOUSEEVENTF_ABSOLUTE|VIRTUALDESK (immune to Windows mouse acceleration)."""
+    vx = int(user32.GetSystemMetrics(76))  # SM_XVIRTUALSCREEN
+    vy = int(user32.GetSystemMetrics(77))  # SM_YVIRTUALSCREEN
+    vw = max(1, int(user32.GetSystemMetrics(78)) or int(user32.GetSystemMetrics(0)) or 1920)
+    vh = max(1, int(user32.GetSystemMetrics(79)) or int(user32.GetSystemMetrics(1)) or 1080)
+    nx = max(0, min(65535, int(round(((sx - vx) * 65535.0) / max(1, vw - 1)))))
+    ny = max(0, min(65535, int(round(((sy - vy) * 65535.0) / max(1, vh - 1)))))
+    inp = INPUT(type=INPUT_MOUSE)
+    inp.mi = MOUSEINPUT(
+        dx=nx,
+        dy=ny,
+        mouseData=0,
+        dwFlags=MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_MOVE_NOCOALESCE,
+        time=0,
+        dwExtraInfo=0,
+    )
+    _send_inputs([inp])
+
+
+def _glide_cursor(tx: int, ty: int, duration_ms: int = 200) -> None:
+    cx, cy = _get_cursor_pos()
+    dist = ((tx - cx) ** 2 + (ty - cy) ** 2) ** 0.5
+    if dist < 12 or duration_ms <= 0:
+        user32.SetCursorPos(tx, ty)
+        return
+    # Snappy yet clearly visible cubic ease-in-out (130ms..240ms)
+    dur_ms = max(130, min(240, int(duration_ms * (0.65 + min(1.0, dist / 1500.0) * 0.55))))
+    steps = max(10, min(18, dur_ms // 14))
+    sleep_s = (dur_ms / 1000.0) / steps
+    for i in range(1, steps + 1):
+        t = i / float(steps)
+        e = 3 * t * t - 2 * t * t * t
+        _move_mouse_abs(int(round(cx + (tx - cx) * e)), int(round(cy + (ty - cy) * e)))
+        time.sleep(sleep_s)
+    # Exact physical pixel landing (eliminates 0..65535 rounding drift before click)
+    user32.SetCursorPos(tx, ty)
+
+
+def _get_window_title(hwnd: int) -> str:
+    length = user32.GetWindowTextLengthW(hwnd)
+    if length <= 0:
+        return ""
+    buf = ctypes.create_unicode_buffer(length + 1)
+    user32.GetWindowTextW(hwnd, buf, length + 1)
+    return buf.value
+
+
+def _get_window_process(hwnd: int) -> str:
+    pid = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    if not pid.value:
+        return ""
+    hproc = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
+    if not hproc:
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(512)
+        size = wintypes.DWORD(512)
+        if kernel32.QueryFullProcessImageNameW(hproc, 0, buf, ctypes.byref(size)):
+            return os.path.basename(buf.value)
+        return ""
+    finally:
+        kernel32.CloseHandle(hproc)
+
+
+def _get_active_window_info() -> dict[str, Any]:
+    hwnd = user32.GetForegroundWindow()
+    if not hwnd:
+        return {"hwnd": 0, "title": "", "process": ""}
+    rect = RECT()
+    user32.GetWindowRect(hwnd, ctypes.byref(rect))
+    return {
+        "hwnd": int(hwnd),
+        "title": _get_window_title(hwnd),
+        "process": _get_window_process(hwnd),
+        "rect": [rect.left, rect.top, rect.right, rect.bottom],
+    }
+
+
+def _list_windows(include_untitled: bool = False) -> list[dict[str, Any]]:
+    active_hwnd = int(user32.GetForegroundWindow() or 0)
+    windows: list[dict[str, Any]] = []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def enum_cb(hwnd: int, _lparam: int) -> bool:
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        title = _get_window_title(hwnd)
+        if not title and not include_untitled:
+            return True
+        rect = RECT()
+        user32.GetWindowRect(hwnd, ctypes.byref(rect))
+        if (rect.right - rect.left) <= 0 or (rect.bottom - rect.top) <= 0:
+            return True
+        windows.append(
+            {
+                "hwnd": int(hwnd),
+                "title": title,
+                "process": _get_window_process(hwnd),
+                "rect": [rect.left, rect.top, rect.right, rect.bottom],
+                "is_active": int(hwnd) == int(active_hwnd),
+                "is_minimized": bool(user32.IsIconic(hwnd)),
+            }
+        )
+        return True
+
+    user32.EnumWindows(enum_cb, 0)
+    return windows
+
+
+def _focus_window(hwnd: int | None = None, title_contains: str | None = None) -> dict[str, Any]:
+    target_hwnd = hwnd
+    matched_title = ""
+    if not target_hwnd and title_contains:
+        needle = title_contains.lower()
+        for win in _list_windows(include_untitled=False):
+            if needle in win["title"].lower() or needle in win["process"].lower():
+                target_hwnd = win["hwnd"]
+                matched_title = win["title"]
+                break
+    if not target_hwnd:
+        raise ValueError(f"Window not found (hwnd={hwnd}, title_contains={title_contains!r})")
+
+    if user32.IsIconic(target_hwnd):
+        user32.ShowWindow(target_hwnd, SW_RESTORE)
+    else:
+        user32.ShowWindow(target_hwnd, SW_SHOW)
+
+    fg = user32.GetForegroundWindow()
+    fg_tid = user32.GetWindowThreadProcessId(fg, None) if fg else 0
+    cur_tid = kernel32.GetCurrentThreadId()
+    attached = False
+    if fg_tid and fg_tid != cur_tid:
+        attached = bool(user32.AttachThreadInput(cur_tid, fg_tid, True))
+    try:
+        user32.BringWindowToTop(target_hwnd)
+        user32.SetForegroundWindow(target_hwnd)
+    finally:
+        if attached:
+            user32.AttachThreadInput(cur_tid, fg_tid, False)
+
+    time.sleep(0.1)
+    return {
+        "op": "focus",
+        "focused_hwnd": int(target_hwnd),
+        "title": matched_title or _get_window_title(target_hwnd),
+    }
+
+
+def _send_inputs(inputs: list[INPUT]) -> None:
+    if not inputs:
+        return
+    arr = (INPUT * len(inputs))(*inputs)
+    user32.SendInput(len(inputs), arr, ctypes.sizeof(INPUT))
+
+
+def _mouse_event(flags: int, mouse_data: int = 0) -> INPUT:
+    inp = INPUT(type=INPUT_MOUSE)
+    udata = ctypes.c_uint32(mouse_data).value
+    inp.mi = MOUSEINPUT(dx=0, dy=0, mouseData=udata, dwFlags=flags, time=0, dwExtraInfo=0)
+    return inp
+
+
+def _key_vk_event(vk: int, key_up: bool = False) -> INPUT:
+    """Synthesize key using hardware scan code (KEYEVENTF_SCANCODE) when available for layout independence."""
+    flags = 0
+    if vk in EXTENDED_VKS:
+        flags |= KEYEVENTF_EXTENDEDKEY
+    if key_up:
+        flags |= KEYEVENTF_KEYUP
+    scan = int(user32.MapVirtualKeyW(vk, MAPVK_VK_TO_VSC))
+    inp = INPUT(type=INPUT_KEYBOARD)
+    if scan > 0 and vk not in (0x5B, 0x5C, 0x5D):  # Win/Apps keys are most reliable via wVk+EXTENDED
+        inp.ki = KEYBDINPUT(wVk=0, wScan=scan, dwFlags=flags | KEYEVENTF_SCANCODE, time=0, dwExtraInfo=0)
+    else:
+        inp.ki = KEYBDINPUT(wVk=vk, wScan=0, dwFlags=flags, time=0, dwExtraInfo=0)
+    return inp
+
+
+def _key_unicode_events(ch: str) -> list[INPUT]:
+    if ch == "\n":
+        return [_key_vk_event(0x0D, False), _key_vk_event(0x0D, True)]
+    if ch == "\t":
+        return [_key_vk_event(0x09, False), _key_vk_event(0x09, True)]
+    events: list[INPUT] = []
+    utf16 = ch.encode("utf-16-le")
+    for i in range(0, len(utf16), 2):
+        code_unit = int.from_bytes(utf16[i : i + 2], "little")
+        down = INPUT(type=INPUT_KEYBOARD)
+        down.ki = KEYBDINPUT(wVk=0, wScan=code_unit, dwFlags=KEYEVENTF_UNICODE, time=0, dwExtraInfo=0)
+        up = INPUT(type=INPUT_KEYBOARD)
+        up.ki = KEYBDINPUT(
+            wVk=0, wScan=code_unit, dwFlags=KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, time=0, dwExtraInfo=0
+        )
+        events.extend([down, up])
+    return events
+
+
+def _press_combo(combo: str) -> None:
+    parts = [p.strip().lower() for p in combo.replace("-", "+").split("+") if p.strip()]
+    if not parts:
+        raise ValueError("Empty key combination")
+    vks: list[int] = []
+    for p in parts:
+        if p not in VK_MAP:
+            raise ValueError(f"Unknown key name: {p!r}")
+        vks.append(VK_MAP[p])
+    # Guard against stuck modifier keys (per MS Learn SendInput guidance)
+    vk_set = set(vks)
+    releases: list[INPUT] = []
+    for mod_vk in (0x10, 0x11, 0x12):  # Shift, Ctrl, Alt
+        if mod_vk not in vk_set and (user32.GetAsyncKeyState(mod_vk) & 0x8000):
+            releases.append(_key_vk_event(mod_vk, True))
+    if releases:
+        _send_inputs(releases)
+    downs = [_key_vk_event(vk, False) for vk in vks]
+    ups = [_key_vk_event(vk, True) for vk in reversed(vks)]
+    _send_inputs(downs)
+    time.sleep(0.02)
+    _send_inputs(ups)
+
+
+def _do_click_screen(sx: int, sy: int, button: str = "left", clicks: int = 1, label: str = "") -> dict[str, Any]:
+    btn = button.lower()
+    clicks = max(1, min(3, int(clicks)))
+    btn_map = {
+        "left": (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+        "right": (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+        "middle": (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+    }
+    down_flag, up_flag = btn_map.get(btn, btn_map["left"])
+    if label:
+        OVERLAY.status(f"Click {label}")
+    _glide_cursor(sx, sy, duration_ms=200)
+    time.sleep(0.03)
+    OVERLAY.pulse(sx, sy)
+    for i in range(clicks):
+        _send_inputs([_mouse_event(down_flag), _mouse_event(up_flag)])
+        if i + 1 < clicks:
+            time.sleep(0.06)
+    return {"op": "click", "screen_pos": [sx, sy], "button": btn, "clicks": clicks}
+
+
+def _do_click(x: float, y: float, button: str = "left", clicks: int = 1, coord_space: str = "image") -> dict[str, Any]:
+    sx, sy = STATE.to_screen_coords(x, y, coord_space)
+    return _do_click_screen(sx, sy, button, clicks, label=f"({int(x)}, {int(y)})")
+
+
+def _do_scroll(
+    clicks: int,
+    x: float | None = None,
+    y: float | None = None,
+    horizontal: bool = False,
+    coord_space: str = "image",
+) -> dict[str, Any]:
+    if x is not None and y is not None:
+        sx, sy = STATE.to_screen_coords(x, y, coord_space)
+        _glide_cursor(sx, sy, duration_ms=40)
+    OVERLAY.status(f"Scrolling {'up' if clicks > 0 else 'down'}")
+    flag = MOUSEEVENTF_HWHEEL if horizontal else MOUSEEVENTF_WHEEL
+    direction = 1 if clicks >= 0 else -1
+    notches = min(40, abs(int(clicks)))
+    for _ in range(notches):
+        _send_inputs([_mouse_event(flag, direction * WHEEL_DELTA)])
+        time.sleep(0.015)
+    return {"op": "scroll", "clicks": clicks, "notches_sent": notches, "horizontal": horizontal}
+
+
+def _do_type(text: str, clear_first: bool = False, press_enter: bool = False, interval_ms: int = 18) -> dict[str, Any]:
+    preview = text[:24] + ("..." if len(text) > 24 else "")
+    OVERLAY.status(f"Typing '{preview}'")
+    if clear_first:
+        _press_combo("ctrl+a")
+        time.sleep(0.04)
+        _press_combo("backspace")
+        time.sleep(0.04)
+    interval = max(0, int(interval_ms)) / 1000.0
+    for ch in text:
+        _send_inputs(_key_unicode_events(ch))
+        if interval > 0:
+            time.sleep(interval)
+    if press_enter:
+        time.sleep(0.06)
+        _press_combo("enter")
+    return {"op": "type", "length": len(text), "press_enter": press_enter}
+
+
+def _wait_idle(timeout_ms: int = 4000, poll_ms: int = 140) -> dict[str, Any]:
+    """Wait until screen stops changing (two consecutive downscaled frames < 0.8% diff)."""
+    OVERLAY.status("Waiting for UI settle...")
+    start = time.monotonic()
+    deadline = start + max(0.3, min(15.0, timeout_ms / 1000.0))
+    poll_s = max(0.08, min(0.5, poll_ms / 1000.0))
+    prev_bytes: bytes | None = None
+    stable_count = 0
+    while time.monotonic() < deadline:
+        try:
+            thumb = ImageGrab.grab(all_screens=False).convert("L").resize((240, 135), Image.Resampling.BILINEAR)
+            cur_bytes = thumb.tobytes()
+            if prev_bytes is not None:
+                diff = sum(abs(a - b) for a, b in zip(prev_bytes, cur_bytes)) / float(len(cur_bytes))
+                if diff < 1.8:
+                    stable_count += 1
+                    if stable_count >= 2:
+                        return {"op": "wait_idle", "settled": True, "elapsed_ms": int((time.monotonic() - start) * 1000)}
+                else:
+                    stable_count = 0
+            prev_bytes = cur_bytes
+        except Exception:
+            break
+        time.sleep(poll_s)
+    return {"op": "wait_idle", "settled": False, "elapsed_ms": int((time.monotonic() - start) * 1000)}
+
+
+def _build_uia_snapshot(hwnd: int = 0, max_elements: int = 90, filter_text: str = "") -> dict[str, Any]:
+    """Fast Text-First UIA observation (NO screenshot image offload -> eliminates 2nd LLM read_file turn!)."""
+    uia_res = UIA.query(
+        {
+            "op": "tree",
+            "hwnd": int(hwnd),
+            "filter": str(filter_text or ""),
+            "max_nodes": max(1, min(150, int(max_elements))),
+            "max_depth": 10,
+            "interactive_only": True,
+        }
+    )
+    raw_nodes = uia_res.get("nodes") or []
+    if isinstance(raw_nodes, dict):
+        raw_nodes = [raw_nodes]
+
+    sw = int(user32.GetSystemMetrics(0)) or 1920
+    sh = int(user32.GetSystemMetrics(1)) or 1080
+    STATE.origin_x, STATE.origin_y = 0, 0
+    STATE.screen_w, STATE.screen_h = sw, sh
+    STATE.img_w = min(1280, sw)
+    STATE.img_h = int(round(sh * (STATE.img_w / max(1, sw))))
+
+    refs: dict[int, dict[str, Any]] = {}
+    compact_lines: list[str] = []
+    idx = 1
+    for node in raw_nodes:
+        c = node.get("center")
+        r = node.get("rect")
+        if not (isinstance(c, list) and len(c) == 2 and isinstance(r, list) and len(r) == 4):
+            continue
+        cx, cy = int(c[0]), int(c[1])
+        icx, icy = STATE.to_image_coords(cx, cy)
+        ir1, ir2 = STATE.to_image_coords(int(r[0]), int(r[1]))
+        ir3, ir4 = STATE.to_image_coords(int(r[2]), int(r[3]))
+        entry = {
+            "ref": idx,
+            "type": node.get("type", ""),
+            "name": node.get("name", ""),
+            "value": node.get("value", ""),
+            "center_screen": [cx, cy],
+            "center_image": [icx, icy],
+            "rect_image": [ir1, ir2, ir3, ir4],
+        }
+        refs[idx] = entry
+        val_part = f' val="{entry["value"]}"' if entry["value"] else ""
+        compact_lines.append(f'[{idx}] {entry["type"]} "{entry["name"]}"{val_part} ({icx},{icy})')
+        idx += 1
+
+    STATE.refs = refs
+    cx, cy = _get_cursor_pos()
+    img_cx, img_cy = STATE.to_image_coords(cx, cy)
+    return {
+        "uia_mode": uia_res.get("mode", "unknown"),
+        "active_window": _get_active_window_info(),
+        "cursor_image": [img_cx, img_cy],
+        "overlay_active": OVERLAY.is_active,
+        "elements_count": len(refs),
+        "elements": compact_lines,
+    }
+
+
+def _wait_for_window(title_contains: str, timeout_ms: int = 10000, poll_ms: int = 350) -> dict[str, Any]:
+    """Wait until a window matching title/process appears (or timeout), reporting active/matched state."""
+    needle = title_contains.lower()
+    OVERLAY.status(f"Waiting for '{title_contains[:24]}'...")
+    deadline = time.monotonic() + max(0.5, min(30.0, timeout_ms / 1000.0))
+    poll_s = max(0.1, min(1.0, poll_ms / 1000.0))
+    while time.monotonic() < deadline:
+        for win in _list_windows(include_untitled=False):
+            if needle in win["title"].lower() or needle in win["process"].lower():
+                time.sleep(0.4)  # brief settle time for UI paint
+                return {
+                    "op": "wait_window",
+                    "found": True,
+                    "matched": win,
+                    "active_window": _get_active_window_info(),
+                }
+        time.sleep(poll_s)
+    return {
+        "op": "wait_window",
+        "found": False,
+        "query": title_contains,
+        "active_window": _get_active_window_info(),
+    }
+
+
+def _do_drag(
+    start_x: float,
+    start_y: float,
+    end_x: float,
+    end_y: float,
+    button: str = "left",
+    duration_ms: int = 250,
+    coord_space: str = "image",
+) -> dict[str, Any]:
+    x1, y1 = STATE.to_screen_coords(start_x, start_y, coord_space)
+    x2, y2 = STATE.to_screen_coords(end_x, end_y, coord_space)
+    down_flag, up_flag = (
+        (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP)
+        if button.lower() == "right"
+        else (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP)
+    )
+    OVERLAY.status("Dragging")
+    duration = max(0.05, int(duration_ms) / 1000.0)
+    steps = max(10, int(duration / 0.015))
+    _glide_cursor(x1, y1, duration_ms=40)
+    _send_inputs([_mouse_event(down_flag)])
+    for i in range(1, steps + 1):
+        t = i / float(steps)
+        user32.SetCursorPos(int(round(x1 + (x2 - x1) * t)), int(round(y1 + (y2 - y1) * t)))
+        time.sleep(duration / steps)
+    _send_inputs([_mouse_event(up_flag)])
+    return {"op": "drag", "from": [x1, y1], "to": [x2, y2]}
+
+
+def _draw_grid(img: Image.Image, step: int = 100) -> Image.Image:
+    out = img.copy()
+    draw = ImageDraw.Draw(out, "RGBA")
+    w, h = out.size
+    half = step // 2
+    for x in range(half, w, step):
+        draw.line([(x, 0), (x, h)], fill=(255, 180, 60, 45), width=1)
+    for y in range(half, h, step):
+        draw.line([(0, y), (w, y)], fill=(255, 180, 60, 45), width=1)
+    for x in range(step, w, step):
+        draw.line([(x, 0), (x, h)], fill=(255, 60, 60, 95), width=1)
+        draw.rectangle([(x + 2, 2), (x + 34, 16)], fill=(0, 0, 0, 180))
+        draw.text((x + 4, 3), str(x), fill=(255, 255, 255, 240))
+    for y in range(step, h, step):
+        draw.line([(0, y), (w, y)], fill=(255, 60, 60, 95), width=1)
+        draw.rectangle([(2, y + 2), (34, y + 16)], fill=(0, 0, 0, 180))
+        draw.text((4, y + 3), str(y), fill=(255, 255, 255, 240))
+    return out
+
+
+def _draw_som_tags(img: Image.Image, refs: dict[int, dict[str, Any]]) -> Image.Image:
+    """Draw crisp Set-of-Mark numbered badges [1], [2], ... onto interactive UIA elements."""
+    out = img.copy()
+    draw = ImageDraw.Draw(out, "RGBA")
+    w, h = out.size
+    for ref_id, node in refs.items():
+        r = node.get("rect_image")
+        if not r or len(r) != 4:
+            continue
+        x1, y1, x2, y2 = r
+        if x2 <= 0 or y2 <= 0 or x1 >= w or y1 >= h:
+            continue
+        bx1 = max(0, min(w - 22, x1))
+        by1 = max(0, min(h - 14, y1))
+        # Subtle bounding box highlight
+        draw.rectangle([(max(0, x1), max(0, y1)), (min(w - 1, x2), min(h - 1, y2))], outline=(255, 70, 70, 150), width=1)
+        tag = str(ref_id)
+        tw = 7 * len(tag) + 6
+        draw.rectangle([(bx1, by1), (bx1 + tw, by1 + 13)], fill=(220, 30, 30, 225))
+        draw.text((bx1 + 3, by1 + 1), tag, fill=(255, 255, 255, 255))
+    return out
+
+
+def _capture_screenshot(
+    max_width: int = 1280,
+    quality: int = 80,
+    grid: bool = False,
+    all_screens: bool = False,
+    region: list[int] | None = None,
+    som_refs: dict[int, dict[str, Any]] | None = None,
+) -> tuple[dict[str, Any], str]:
+    if region and len(region) == 4:
+        bbox = tuple(int(v) for v in region)
+        img = ImageGrab.grab(bbox=bbox, all_screens=True)
+        origin_x, origin_y = bbox[0], bbox[1]
+        screen_w = bbox[2] - bbox[0]
+        screen_h = bbox[3] - bbox[1]
+    elif all_screens:
+        img = ImageGrab.grab(all_screens=True)
+        origin_x = int(user32.GetSystemMetrics(76))
+        origin_y = int(user32.GetSystemMetrics(77))
+        screen_w, screen_h = img.size
+    else:
+        img = ImageGrab.grab(all_screens=False)
+        origin_x, origin_y = 0, 0
+        screen_w, screen_h = img.size
+
+    if max_width > 0 and img.width > max_width:
+        ratio = max_width / float(img.width)
+        new_h = max(1, int(round(img.height * ratio)))
+        img = img.resize((max_width, new_h), Image.Resampling.LANCZOS)
+
+    STATE.origin_x = origin_x
+    STATE.origin_y = origin_y
+    STATE.screen_w = screen_w
+    STATE.screen_h = screen_h
+    STATE.img_w = img.width
+    STATE.img_h = img.height
+
+    if som_refs:
+        img = _draw_som_tags(img, som_refs)
+    elif grid:
+        img = _draw_grid(img, step=100)
+
+    rgb = img.convert("RGB")
+    buf = io.BytesIO()
+    rgb.save(buf, format="JPEG", quality=max(30, min(95, quality)))
+    raw = buf.getvalue()
+    b64 = base64.b64encode(raw).decode("ascii")
+
+    latest_path = os.path.join(STATE.temp_dir, "latest.jpg")
+    try:
+        with open(latest_path, "wb") as f:
+            f.write(raw)
+    except Exception:
+        latest_path = ""
+
+    cx, cy = _get_cursor_pos()
+    img_cx, img_cy = STATE.to_image_coords(cx, cy)
+
+    meta = {
+        "screen_size": [screen_w, screen_h],
+        "image_size": [img.width, img.height],
+        "cursor_image": [img_cx, img_cy],
+        "overlay_active": OVERLAY.is_active,
+        "active_window": _get_active_window_info(),
+        "saved_path": latest_path,
+    }
+    return meta, b64
+
+
+def _observe_desktop(
+    hwnd: int = 0,
+    max_elements: int = 90,
+    filter_text: str = "",
+    annotate: bool = True,
+) -> tuple[dict[str, Any], str]:
+    """Capture Set-of-Mark observation: UIA interactive elements [1..N] + annotated screenshot."""
+    uia_res = UIA.query(
+        {
+            "op": "tree",
+            "hwnd": int(hwnd),
+            "filter": str(filter_text or ""),
+            "max_nodes": max(1, min(150, int(max_elements))),
+            "max_depth": 10,
+            "interactive_only": True,
+        }
+    )
+    raw_nodes = uia_res.get("nodes") or []
+    if isinstance(raw_nodes, dict):
+        raw_nodes = [raw_nodes]
+
+    # Ensure STATE screen/image dimensions are up-to-date before mapping rects
+    sw = int(user32.GetSystemMetrics(0)) or 1920
+    sh = int(user32.GetSystemMetrics(1)) or 1080
+    STATE.origin_x, STATE.origin_y = 0, 0
+    STATE.screen_w, STATE.screen_h = sw, sh
+    STATE.img_w = min(1280, sw)
+    STATE.img_h = int(round(sh * (STATE.img_w / max(1, sw))))
+
+    refs: dict[int, dict[str, Any]] = {}
+    compact_lines: list[str] = []
+    idx = 1
+    for node in raw_nodes:
+        c = node.get("center")
+        r = node.get("rect")
+        if not (isinstance(c, list) and len(c) == 2 and isinstance(r, list) and len(r) == 4):
+            continue
+        cx, cy = int(c[0]), int(c[1])
+        icx, icy = STATE.to_image_coords(cx, cy)
+        ir1, ir2 = STATE.to_image_coords(int(r[0]), int(r[1]))
+        ir3, ir4 = STATE.to_image_coords(int(r[2]), int(r[3]))
+        entry = {
+            "ref": idx,
+            "type": node.get("type", ""),
+            "name": node.get("name", ""),
+            "value": node.get("value", ""),
+            "center_screen": [cx, cy],
+            "center_image": [icx, icy],
+            "rect_image": [ir1, ir2, ir3, ir4],
+        }
+        refs[idx] = entry
+        val_part = f' val="{entry["value"]}"' if entry["value"] else ""
+        compact_lines.append(f'[{idx}] {entry["type"]} "{entry["name"]}"{val_part} ({icx},{icy})')
+        idx += 1
+
+    STATE.refs = refs
+    meta, b64 = _capture_screenshot(som_refs=refs if (annotate and refs) else None)
+    meta["elements_count"] = len(refs)
+    meta["elements"] = compact_lines
+    meta["hint"] = "Use op='click_ref' or op='type_ref' with ref=N in desktop_batch, or op='click_text'."
+    return meta, b64
+
+
+def _click_by_text(text: str, button: str = "left", clicks: int = 1, hwnd: int = 0) -> dict[str, Any]:
+    uia_res = UIA.query(
+        {
+            "op": "tree",
+            "hwnd": int(hwnd),
+            "filter": str(text),
+            "max_nodes": 10,
+            "max_depth": 12,
+            "interactive_only": False,
+        }
+    )
+    nodes = uia_res.get("nodes") or []
+    if isinstance(nodes, dict):
+        nodes = [nodes]
+    if not nodes:
+        raise ValueError(f"UI element matching {text!r} not found in active window")
+    # Prefer exact-ish or interactive match
+    chosen = nodes[0]
+    tl = text.lower()
+    for n in nodes:
+        if str(n.get("name", "")).lower() == tl:
+            chosen = n
+            break
+    c = chosen["center"]
+    res = _do_click_screen(int(c[0]), int(c[1]), button, clicks, label=f"'{chosen.get('name', text)[:24]}'")
+    res["matched_element"] = {"type": chosen.get("type"), "name": chosen.get("name")}
+    return res
+
+
+def _clipboard_get() -> str:
+    if not user32.OpenClipboard(None):
+        raise RuntimeError("Could not open Windows clipboard")
+    try:
+        handle = user32.GetClipboardData(CF_UNICODETEXT)
+        if not handle:
+            return ""
+        ptr = kernel32.GlobalLock(handle)
+        if not ptr:
+            return ""
+        try:
+            return ctypes.wstring_at(ptr)
+        finally:
+            kernel32.GlobalUnlock(handle)
+    finally:
+        user32.CloseClipboard()
+
+
+def _clipboard_set(text: str) -> None:
+    if not user32.OpenClipboard(None):
+        raise RuntimeError("Could not open Windows clipboard")
+    try:
+        user32.EmptyClipboard()
+        data = (text + "\0").encode("utf-16-le")
+        hmem = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(data))
+        if not hmem:
+            raise MemoryError("GlobalAlloc failed")
+        ptr = kernel32.GlobalLock(hmem)
+        if not ptr:
+            raise RuntimeError("GlobalLock failed")
+        try:
+            ctypes.memmove(ptr, data, len(data))
+        finally:
+            kernel32.GlobalUnlock(hmem)
+        if not user32.SetClipboardData(CF_UNICODETEXT, hmem):
+            raise RuntimeError("SetClipboardData failed")
+    finally:
+        user32.CloseClipboard()
+
+
+# ---------------------------------------------------------------------------
+# Tool Definitions (v3.0)
+# ---------------------------------------------------------------------------
+TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "desktop_observe",
+        "description": (
+            "PRIMARY OBSERVATION TOOL (like /browser snapshot): Captures a Set-of-Mark annotated screenshot "
+            "with numbered red tags [1..N] on interactive Windows UI elements PLUS a compact element list. "
+            "Then use ref=N with op='click_ref' or op='type_ref' in desktop_batch for 100% accurate clicks."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "hwnd": {"type": "integer", "default": 0, "description": "Window handle (0 = active window)."},
+                "filter": {"type": "string", "default": "", "description": "Optional substring to filter tagged elements."},
+                "max_elements": {"type": "integer", "default": 60},
+                "annotate": {"type": "boolean", "default": True, "description": "Draw [1..N] Set-of-Mark badges on screenshot."},
+            },
+        },
+    },
+    {
+        "name": "desktop_batch",
+        "description": (
+            "PRIMARY ACTION TOOL (like /browser script): Execute a planned multi-step sequence in ONE call "
+            "with a live red border, live status pill, click pulse rings, and ONE final observation/screenshot. "
+            "Ops: 'focus', 'launch', 'click_ref', 'type_ref', 'click_text', 'click', 'move', 'drag', 'scroll', 'type', 'key', 'wait', 'clipboard_set'."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "actions": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "op": {
+                                "type": "string",
+                                "enum": [
+                                    "focus", "launch", "click_ref", "type_ref", "click_text",
+                                    "click", "move", "drag", "scroll", "type", "key", "wait", "wait_window", "wait_idle", "clipboard_set",
+                                ],
+                            },
+                            "ref": {"type": "integer", "description": "Element ref ID from desktop_observe."},
+                            "x": {"type": "number"},
+                            "y": {"type": "number"},
+                            "start_x": {"type": "number"},
+                            "start_y": {"type": "number"},
+                            "end_x": {"type": "number"},
+                            "end_y": {"type": "number"},
+                            "button": {"type": "string", "default": "left"},
+                            "clicks": {"type": "integer", "default": 1},
+                            "horizontal": {"type": "boolean", "default": False},
+                            "coord_space": {"type": "string", "enum": ["image", "normalized", "screen"], "default": "image"},
+                            "text": {"type": "string"},
+                            "clear_first": {"type": "boolean", "default": False},
+                            "press_enter": {"type": "boolean", "default": False},
+                            "key": {"type": "string"},
+                            "repeat": {"type": "integer", "default": 1},
+                            "title_contains": {"type": "string"},
+                            "hwnd": {"type": "integer"},
+                            "target": {"type": "string"},
+                            "args": {"type": "array", "items": {"type": "string"}},
+                            "ms": {"type": "integer", "default": 250},
+                        },
+                        "required": ["op"],
+                    },
+                },
+                "return_mode": {
+                    "type": "string",
+                    "enum": ["uia", "observe", "screenshot", "none"],
+                    "default": "uia",
+                    "description": "Fast Text-First 'uia' (default: returns [1..N] UIA elements in JSON with ZERO image offload/2nd turn; auto-falls back to screenshot if 0 elements), 'observe' (Set-of-Mark image + refs), 'screenshot' (raw image), or 'none'.",
+                },
+                "observe_after": {"type": "boolean", "default": False, "description": "Legacy alias for return_mode='observe'."},
+                "screenshot_after": {"type": "boolean", "default": False, "description": "Legacy alias for return_mode='screenshot'."},
+                "grid": {"type": "boolean", "default": False},
+                "delay_ms": {"type": "integer", "default": 180},
+                "keep_overlay": {"type": "boolean", "default": True, "description": "Set false on the final step of a task to hide the red border immediately."},
+            },
+            "required": ["actions"],
+        },
+    },
+    {
+        "name": "desktop_extract_text",
+        "description": "Extract all readable visible text from the active window (or specified hwnd) via fast UI Automation — analogous to document.body.innerText in /browser.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "hwnd": {"type": "integer", "default": 0},
+                "max_items": {"type": "integer", "default": 250},
+            },
+        },
+    },
+    {
+        "name": "desktop_ui_tree",
+        "description": "Query the Windows UI Automation tree of the active window (or hwnd) with optional filter. Runs in ~40ms via persistent worker.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "hwnd": {"type": "integer", "default": 0},
+                "filter": {"type": "string", "default": ""},
+                "max_nodes": {"type": "integer", "default": 80},
+                "max_depth": {"type": "integer", "default": 10},
+                "interactive_only": {"type": "boolean", "default": False},
+            },
+        },
+    },
+    {
+        "name": "desktop_overlay",
+        "description": "Show or hide the live red screen-edge control border and optionally update its status pill text.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "active": {"type": "boolean"},
+                "status": {"type": "string", "default": ""},
+                "timeout_sec": {"type": "number", "default": 25.0},
+            },
+            "required": ["active"],
+        },
+    },
+    {
+        "name": "desktop_screenshot",
+        "description": "Capture a raw screenshot (or grid screenshot) without UIA Set-of-Mark tagging.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "max_width": {"type": "integer", "default": 1280},
+                "quality": {"type": "integer", "default": 80},
+                "grid": {"type": "boolean", "default": False},
+                "all_screens": {"type": "boolean", "default": False},
+                "region": {"type": "array", "items": {"type": "integer"}, "minItems": 4, "maxItems": 4},
+            },
+        },
+    },
+    {
+        "name": "desktop_click",
+        "description": "Single click at (x, y). For multi-step flows or element refs, prefer desktop_batch.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "x": {"type": "number"},
+                "y": {"type": "number"},
+                "button": {"type": "string", "enum": ["left", "right", "middle"], "default": "left"},
+                "clicks": {"type": "integer", "default": 1, "minimum": 1, "maximum": 3},
+                "coord_space": {"type": "string", "enum": ["image", "normalized", "screen"], "default": "image"},
+                "screenshot_after": {"type": "boolean", "default": False},
+                "delay_ms": {"type": "integer", "default": 200},
+            },
+            "required": ["x", "y"],
+        },
+    },
+    {
+        "name": "desktop_move",
+        "description": "Smoothly move cursor to (x, y).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "x": {"type": "number"},
+                "y": {"type": "number"},
+                "coord_space": {"type": "string", "enum": ["image", "normalized", "screen"], "default": "image"},
+                "screenshot_after": {"type": "boolean", "default": False},
+            },
+            "required": ["x", "y"],
+        },
+    },
+    {
+        "name": "desktop_drag",
+        "description": "Drag mouse from (start_x, start_y) to (end_x, end_y).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "start_x": {"type": "number"},
+                "start_y": {"type": "number"},
+                "end_x": {"type": "number"},
+                "end_y": {"type": "number"},
+                "button": {"type": "string", "enum": ["left", "right"], "default": "left"},
+                "duration_ms": {"type": "integer", "default": 250},
+                "coord_space": {"type": "string", "enum": ["image", "normalized", "screen"], "default": "image"},
+                "screenshot_after": {"type": "boolean", "default": False},
+            },
+            "required": ["start_x", "start_y", "end_x", "end_y"],
+        },
+    },
+    {
+        "name": "desktop_scroll",
+        "description": "Scroll wheel at (x, y) using notched ±120 events (works in Win32, Electron, WebView2).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "clicks": {"type": "integer"},
+                "x": {"type": "number"},
+                "y": {"type": "number"},
+                "horizontal": {"type": "boolean", "default": False},
+                "coord_space": {"type": "string", "enum": ["image", "normalized", "screen"], "default": "image"},
+                "screenshot_after": {"type": "boolean", "default": True},
+            },
+            "required": ["clicks"],
+        },
+    },
+    {
+        "name": "desktop_type",
+        "description": "Type Unicode text (Cyrillic/Latin/symbols regardless of keyboard layout).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "text": {"type": "string"},
+                "clear_first": {"type": "boolean", "default": False},
+                "press_enter": {"type": "boolean", "default": False},
+                "interval_ms": {"type": "integer", "default": 2},
+                "screenshot_after": {"type": "boolean", "default": False},
+            },
+            "required": ["text"],
+        },
+    },
+    {
+        "name": "desktop_key",
+        "description": "Press a key or hotkey combo (e.g. 'enter', 'esc', 'ctrl+c', 'alt+tab', 'win+r').",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "key": {"type": "string"},
+                "repeat": {"type": "integer", "default": 1, "minimum": 1, "maximum": 20},
+                "screenshot_after": {"type": "boolean", "default": False},
+                "delay_ms": {"type": "integer", "default": 150},
+            },
+            "required": ["key"],
+        },
+    },
+    {
+        "name": "desktop_list_windows",
+        "description": "List visible top-level Windows windows with hwnd, title, process, rect, and active state.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"include_untitled": {"type": "boolean", "default": False}},
+        },
+    },
+    {
+        "name": "desktop_focus_window",
+        "description": "Bring a window to foreground by title/process substring or hwnd.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "title_contains": {"type": "string"},
+                "hwnd": {"type": "integer"},
+                "screenshot_after": {"type": "boolean", "default": False},
+            },
+        },
+    },
+    {
+        "name": "desktop_launch_app",
+        "description": "Launch a Windows application, file, folder, or URL.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {"type": "string"},
+                "args": {"type": "array", "items": {"type": "string"}},
+                "wait_ms": {"type": "integer", "default": 800},
+                "screenshot_after": {"type": "boolean", "default": False},
+            },
+            "required": ["target"],
+        },
+    },
+    {
+        "name": "desktop_clipboard",
+        "description": "Read or write UTF-16 Unicode text in the Windows clipboard.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["get", "set"]},
+                "text": {"type": "string"},
+            },
+            "required": ["action"],
+        },
+    },
+    {
+        "name": "desktop_wait",
+        "description": "Wait for ms milliseconds and optionally capture a screenshot.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "ms": {"type": "integer", "default": 500, "minimum": 50, "maximum": 30000},
+                "screenshot_after": {"type": "boolean", "default": True},
+            },
+        },
+    },
+]
+
+
+def _with_optional_screenshot(
+    payload: dict[str, Any], screenshot_after: bool, delay_ms: int = 200, grid: bool = False
+) -> list[dict[str, Any]]:
+    if not screenshot_after:
+        return [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}]
+    if delay_ms > 0:
+        time.sleep(delay_ms / 1000.0)
+    meta, b64 = _capture_screenshot(grid=grid)
+    payload["screenshot"] = meta
+    return [
+        {"type": "text", "text": json.dumps(payload, ensure_ascii=False)},
+        {"type": "image", "data": b64, "mimeType": "image/jpeg"},
+    ]
+
+
+def handle_tool_call(name: str, args: dict[str, Any]) -> list[dict[str, Any]]:
+    if name == "desktop_overlay":
+        if bool(args.get("active", True)):
+            OVERLAY.show(float(args.get("timeout_sec", 25.0)), str(args.get("status", "")))
+        else:
+            OVERLAY.hide()
+        return [{"type": "text", "text": json.dumps({"ok": True, "overlay_active": OVERLAY.is_active})}]
+
+    if name == "desktop_observe":
+        meta, b64 = _observe_desktop(
+            hwnd=int(args.get("hwnd", 0)),
+            max_elements=int(args.get("max_elements", 60)),
+            filter_text=str(args.get("filter", "")),
+            annotate=bool(args.get("annotate", True)),
+        )
+        return [
+            {"type": "text", "text": json.dumps(meta, ensure_ascii=False)},
+            {"type": "image", "data": b64, "mimeType": "image/jpeg"},
+        ]
+
+    if name == "desktop_extract_text":
+        res = UIA.query(
+            {
+                "op": "text",
+                "hwnd": int(args.get("hwnd", 0)),
+                "max_items": int(args.get("max_items", 250)),
+            }
+        )
+        return [{"type": "text", "text": json.dumps(res, ensure_ascii=False)}]
+
+    if name == "desktop_ui_tree":
+        res = UIA.query(
+            {
+                "op": "tree",
+                "hwnd": int(args.get("hwnd", 0)),
+                "filter": str(args.get("filter", "")),
+                "max_nodes": int(args.get("max_nodes", 80)),
+                "max_depth": int(args.get("max_depth", 10)),
+                "interactive_only": bool(args.get("interactive_only", False)),
+            }
+        )
+        nodes = res.get("nodes") or []
+        if isinstance(nodes, dict):
+            nodes = [nodes]
+        for node in nodes:
+            c = node.get("center")
+            if isinstance(c, list) and len(c) == 2:
+                ix, iy = STATE.to_image_coords(int(c[0]), int(c[1]))
+                node["center_image"] = [ix, iy]
+        res["nodes"] = nodes
+        return [{"type": "text", "text": json.dumps(res, ensure_ascii=False)}]
+
+    if name == "desktop_batch":
+        actions = args.get("actions") or []
+        OVERLAY.show(status=f"Running batch ({len(actions)} steps)")
+        results: list[dict[str, Any]] = []
+        for idx, act in enumerate(actions):
+            op = str(act.get("op", "")).lower()
+            if op == "focus":
+                OVERLAY.status(f"Focus {act.get('title_contains') or act.get('hwnd')}")
+                results.append(_focus_window(hwnd=act.get("hwnd"), title_contains=act.get("title_contains")))
+            elif op == "launch":
+                target = str(act["target"])
+                OVERLAY.status(f"Launch {target[:28]}")
+                cmd_args = act.get("args") or []
+                if cmd_args:
+                    subprocess.Popen([target, *[str(a) for a in cmd_args]], shell=False)
+                else:
+                    os.startfile(target)  # type: ignore[attr-defined]
+                results.append({"op": "launch", "target": target})
+            elif op == "click_ref":
+                ref_id = int(act["ref"])
+                if ref_id not in STATE.refs:
+                    raise ValueError(f"Unknown ref={ref_id}. Call desktop_observe first.")
+                entry = STATE.refs[ref_id]
+                cx, cy = entry["center_screen"]
+                res = _do_click_screen(cx, cy, str(act.get("button", "left")), int(act.get("clicks", 1)), label=f"[{ref_id}] {entry['name'][:20]}")
+                res["ref"] = ref_id
+                results.append(res)
+            elif op == "type_ref":
+                ref_id = int(act["ref"])
+                if ref_id not in STATE.refs:
+                    raise ValueError(f"Unknown ref={ref_id}. Call desktop_observe first.")
+                entry = STATE.refs[ref_id]
+                cx, cy = entry["center_screen"]
+                _do_click_screen(cx, cy, "left", 1, label=f"[{ref_id}] {entry['name'][:20]}")
+                time.sleep(0.06)
+                t_res = _do_type(str(act["text"]), bool(act.get("clear_first", False)), bool(act.get("press_enter", False)))
+                t_res["ref"] = ref_id
+                results.append(t_res)
+            elif op == "click_text":
+                results.append(
+                    _click_by_text(
+                        str(act["text"]),
+                        str(act.get("button", "left")),
+                        int(act.get("clicks", 1)),
+                        int(act.get("hwnd", 0)),
+                    )
+                )
+            elif op == "click":
+                results.append(
+                    _do_click(
+                        float(act["x"]),
+                        float(act["y"]),
+                        str(act.get("button", "left")),
+                        int(act.get("clicks", 1)),
+                        str(act.get("coord_space", "image")),
+                    )
+                )
+            elif op == "move":
+                sx, sy = STATE.to_screen_coords(
+                    float(act["x"]), float(act["y"]), str(act.get("coord_space", "image"))
+                )
+                _glide_cursor(sx, sy, duration_ms=50)
+                results.append({"op": "move", "screen_pos": [sx, sy]})
+            elif op == "drag":
+                results.append(
+                    _do_drag(
+                        float(act["start_x"]),
+                        float(act["start_y"]),
+                        float(act["end_x"]),
+                        float(act["end_y"]),
+                        str(act.get("button", "left")),
+                        int(act.get("ms", 250)),
+                        str(act.get("coord_space", "image")),
+                    )
+                )
+            elif op == "scroll":
+                results.append(
+                    _do_scroll(
+                        int(act["clicks"]),
+                        float(act["x"]) if "x" in act else None,
+                        float(act["y"]) if "y" in act else None,
+                        bool(act.get("horizontal", False)),
+                        str(act.get("coord_space", "image")),
+                    )
+                )
+            elif op == "type":
+                results.append(
+                    _do_type(
+                        str(act["text"]),
+                        bool(act.get("clear_first", False)),
+                        bool(act.get("press_enter", False)),
+                    )
+                )
+            elif op == "key":
+                key = str(act["key"])
+                repeat = max(1, min(20, int(act.get("repeat", 1))))
+                OVERLAY.status(f"Key {key}")
+                for i in range(repeat):
+                    _press_combo(key)
+                    if i + 1 < repeat:
+                        time.sleep(0.04)
+                results.append({"op": "key", "key": key, "repeat": repeat})
+            elif op == "wait":
+                ms = max(20, min(15000, int(act.get("ms", 250))))
+                time.sleep(ms / 1000.0)
+                results.append({"op": "wait", "ms": ms})
+            elif op == "wait_window":
+                results.append(
+                    _wait_for_window(
+                        str(act.get("title_contains") or act.get("text") or ""),
+                        int(act.get("ms", 10000)),
+                    )
+                )
+            elif op == "wait_idle":
+                results.append(_wait_idle(int(act.get("ms", 4000))))
+            elif op == "clipboard_set":
+                text = str(act.get("text", ""))
+                _clipboard_set(text)
+                results.append({"op": "clipboard_set", "length": len(text)})
+            else:
+                raise ValueError(f"Unknown batch op at index {idx}: {op!r}")
+
+        if not bool(args.get("keep_overlay", True)):
+            OVERLAY.hide()
+
+        delay_ms = int(args.get("delay_ms", 180))
+        raw_mode = args.get("return_mode")
+        if raw_mode:
+            mode = str(raw_mode).lower()
+        elif args.get("observe_after") is True:
+            mode = "observe"
+        elif args.get("screenshot_after") is True:
+            mode = "screenshot"
+        elif args.get("screenshot_after") is False and args.get("observe_after") is False:
+            mode = "none"
+        else:
+            mode = "uia"
+
+        if mode == "none":
+            return [{"type": "text", "text": json.dumps({"ok": True, "executed": len(results), "steps": results}, ensure_ascii=False)}]
+
+        if delay_ms > 0:
+            time.sleep(delay_ms / 1000.0)
+
+        if mode == "uia":
+            snap = _build_uia_snapshot()
+            if snap["elements_count"] > 0:
+                payload = {"ok": True, "executed": len(results), "steps": results, "uia": snap}
+                return [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}]
+            # Auto-fallback to screenshot when window exposes 0 UIA elements (canvas/game/custom UI)
+            mode = "screenshot"
+
+        if mode == "observe":
+            meta, b64 = _observe_desktop(annotate=not bool(args.get("grid", False)))
+            payload = {"ok": True, "executed": len(results), "steps": results, "observation": meta}
+            return [
+                {"type": "text", "text": json.dumps(payload, ensure_ascii=False)},
+                {"type": "image", "data": b64, "mimeType": "image/jpeg"},
+            ]
+
+        return _with_optional_screenshot(
+            {"ok": True, "executed": len(results), "steps": results},
+            True,
+            0,
+            bool(args.get("grid", False)),
+        )
+
+    if name == "desktop_screenshot":
+        meta, b64 = _capture_screenshot(
+            max_width=int(args.get("max_width", 1280)),
+            quality=int(args.get("quality", 80)),
+            grid=bool(args.get("grid", False)),
+            all_screens=bool(args.get("all_screens", False)),
+            region=args.get("region"),
+        )
+        return [
+            {"type": "text", "text": json.dumps(meta, ensure_ascii=False)},
+            {"type": "image", "data": b64, "mimeType": "image/jpeg"},
+        ]
+
+    if name == "desktop_click":
+        OVERLAY.show()
+        res = _do_click(
+            float(args["x"]),
+            float(args["y"]),
+            str(args.get("button", "left")),
+            int(args.get("clicks", 1)),
+            str(args.get("coord_space", "image")),
+        )
+        return _with_optional_screenshot(res, bool(args.get("screenshot_after", False)), int(args.get("delay_ms", 200)))
+
+    if name == "desktop_move":
+        OVERLAY.show()
+        sx, sy = STATE.to_screen_coords(float(args["x"]), float(args["y"]), str(args.get("coord_space", "image")))
+        _glide_cursor(sx, sy, duration_ms=50)
+        return _with_optional_screenshot({"ok": True, "action": "move", "screen_pos": [sx, sy]}, bool(args.get("screenshot_after", False)), 100)
+
+    if name == "desktop_drag":
+        OVERLAY.show()
+        res = _do_drag(
+            float(args["start_x"]),
+            float(args["start_y"]),
+            float(args["end_x"]),
+            float(args["end_y"]),
+            str(args.get("button", "left")),
+            int(args.get("duration_ms", 250)),
+            str(args.get("coord_space", "image")),
+        )
+        return _with_optional_screenshot(res, bool(args.get("screenshot_after", False)), 200)
+
+    if name == "desktop_scroll":
+        OVERLAY.show()
+        res = _do_scroll(
+            int(args["clicks"]),
+            float(args["x"]) if "x" in args else None,
+            float(args["y"]) if "y" in args else None,
+            bool(args.get("horizontal", False)),
+            str(args.get("coord_space", "image")),
+        )
+        return _with_optional_screenshot(res, bool(args.get("screenshot_after", True)), 200)
+
+    if name == "desktop_type":
+        OVERLAY.show()
+        res = _do_type(
+            str(args["text"]),
+            bool(args.get("clear_first", False)),
+            bool(args.get("press_enter", False)),
+            int(args.get("interval_ms", 2)),
+        )
+        return _with_optional_screenshot(res, bool(args.get("screenshot_after", False)), 150)
+
+    if name == "desktop_key":
+        OVERLAY.show()
+        key = str(args["key"])
+        repeat = max(1, min(20, int(args.get("repeat", 1))))
+        OVERLAY.status(f"Key {key}")
+        for i in range(repeat):
+            _press_combo(key)
+            if i + 1 < repeat:
+                time.sleep(0.04)
+        return _with_optional_screenshot(
+            {"ok": True, "action": "key", "key": key, "repeat": repeat},
+            bool(args.get("screenshot_after", False)),
+            int(args.get("delay_ms", 150)),
+        )
+
+    if name == "desktop_list_windows":
+        wins = _list_windows(include_untitled=bool(args.get("include_untitled", False)))
+        return [{"type": "text", "text": json.dumps({"count": len(wins), "windows": wins}, ensure_ascii=False)}]
+
+    if name == "desktop_focus_window":
+        OVERLAY.show()
+        res = _focus_window(hwnd=args.get("hwnd"), title_contains=args.get("title_contains"))
+        return _with_optional_screenshot(res, bool(args.get("screenshot_after", False)), 150)
+
+    if name == "desktop_launch_app":
+        OVERLAY.show(status=f"Launch {str(args['target'])[:28]}")
+        target = str(args["target"])
+        cmd_args = args.get("args") or []
+        if cmd_args:
+            subprocess.Popen([target, *[str(a) for a in cmd_args]], shell=False)
+        else:
+            os.startfile(target)  # type: ignore[attr-defined]
+        wait_ms = max(0, min(15000, int(args.get("wait_ms", 800))))
+        return _with_optional_screenshot({"ok": True, "action": "launch_app", "target": target}, bool(args.get("screenshot_after", False)), wait_ms)
+
+    if name == "desktop_clipboard":
+        action = str(args["action"]).lower()
+        if action == "get":
+            return [{"type": "text", "text": json.dumps({"text": _clipboard_get()}, ensure_ascii=False)}]
+        if action == "set":
+            text = str(args.get("text", ""))
+            _clipboard_set(text)
+            return [{"type": "text", "text": json.dumps({"ok": True, "length": len(text)}, ensure_ascii=False)}]
+        raise ValueError(f"Unknown clipboard action: {action!r}")
+
+    if name == "desktop_wait":
+        ms = max(50, min(30000, int(args.get("ms", 500))))
+        time.sleep(ms / 1000.0)
+        return _with_optional_screenshot({"ok": True, "waited_ms": ms}, bool(args.get("screenshot_after", True)), 0)
+
+    raise ValueError(f"Unknown tool: {name!r}")
+
+
+# ---------------------------------------------------------------------------
+# Minimal JSON-RPC 2.0 MCP Stdio Loop
+# ---------------------------------------------------------------------------
+def _write_message(msg: dict[str, Any]) -> None:
+    sys.stdout.write(json.dumps(msg, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def main() -> None:
+    for raw_line in sys.stdin:
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+        except json.JSONDecodeError as exc:
+            _write_message({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(exc)}})
+            continue
+
+        req_id = req.get("id")
+        method = req.get("method", "")
+        params = req.get("params") or {}
+
+        if req_id is None:
+            continue
+
+        try:
+            if method == "initialize":
+                proto = params.get("protocolVersion") or "2024-11-05"
+                _write_message(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "protocolVersion": proto,
+                            "capabilities": {"tools": {"listChanged": False}},
+                            "serverInfo": {"name": "windows-desktop-mcp", "version": "4.1.0"},
+                        },
+                    }
+                )
+            elif method == "ping":
+                _write_message({"jsonrpc": "2.0", "id": req_id, "result": {}})
+            elif method == "tools/list":
+                _write_message({"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}})
+            elif method == "tools/call":
+                tool_name = params.get("name", "")
+                tool_args = params.get("arguments") or {}
+                try:
+                    content = handle_tool_call(tool_name, tool_args)
+                    _write_message(
+                        {"jsonrpc": "2.0", "id": req_id, "result": {"content": content, "isError": False}}
+                    )
+                except Exception as exc:
+                    err_text = f"Error in {tool_name}: {exc}"
+                    sys.stderr.write(traceback.format_exc() + "\n")
+                    sys.stderr.flush()
+                    _write_message(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": {"content": [{"type": "text", "text": err_text}], "isError": True},
+                        }
+                    )
+            else:
+                _write_message(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {"code": -32601, "message": f"Method not found: {method}"},
+                    }
+                )
+        except Exception as exc:
+            sys.stderr.write(traceback.format_exc() + "\n")
+            sys.stderr.flush()
+            _write_message({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32603, "message": str(exc)}})
+
+
+if __name__ == "__main__":
+    main()

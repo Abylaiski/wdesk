@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "windows-desktop-mcp": {
+      "command": "python",
+      "args": [
+        "-u",
+        "server/windows_desktop_mcp.py"
+      ],
+      "env": {
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONUNBUFFERED": "1"
+      }
+    }
+  }
+}
