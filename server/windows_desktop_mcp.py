@@ -52,6 +52,63 @@ _enable_dpi_awareness()
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 OVERLAY_SCRIPT = os.path.join(SCRIPT_DIR, "overlay.py")
 UIA_WORKER_SCRIPT = os.path.join(SCRIPT_DIR, "uia_worker.ps1")
+OCR_WORKER_SCRIPT = os.path.join(SCRIPT_DIR, "ocr_worker.ps1")
+
+VK_ESCAPE = 0x1B
+USER_MOUSE_TAKEOVER_PX = 65
+
+DEFAULT_BLOCKED_PROCESSES = {
+    "credentialuibroker.exe",
+    "consent.exe",
+    "keepass.exe",
+    "keepassxc.exe",
+    "1password.exe",
+    "bitwarden.exe",
+    "lastpass.exe",
+}
+
+
+class UserAbortError(RuntimeError):
+    """Raised when the human physically grabs the mouse or presses Esc during automation."""
+
+
+class PolicyRefusedError(RuntimeError):
+    """Raised when input injection targets a blocked or read-only process."""
+
+
+class AppPolicy:
+    """Per-app input guard (blocked and read-only process lists, configurable via env vars)."""
+
+    def __init__(self) -> None:
+        self.blocked: set[str] = set(DEFAULT_BLOCKED_PROCESSES)
+        self.readonly: set[str] = set()
+        self.reload_from_env()
+
+    def reload_from_env(self) -> None:
+        extra_blocked = os.environ.get("WINDOWS_DESKTOP_BLOCKED_PROCESSES", "")
+        extra_ro = os.environ.get("WINDOWS_DESKTOP_READONLY_PROCESSES", "")
+        self.blocked = set(DEFAULT_BLOCKED_PROCESSES)
+        self.readonly = set()
+        for item in extra_blocked.split(","):
+            name = item.strip().lower()
+            if name:
+                self.blocked.add(name)
+        for item in extra_ro.split(","):
+            name = item.strip().lower()
+            if name:
+                self.readonly.add(name)
+
+    def check_input_allowed(self, process_name: str, title: str = "") -> tuple[bool, str]:
+        proc = (process_name or "").strip().lower()
+        if proc and proc in self.blocked:
+            return False, f"Input blocked for protected process: {process_name}"
+        if proc and proc in self.readonly:
+            return False, f"Process is configured read-only: {process_name}"
+        return True, ""
+
+
+POLICY = AppPolicy()
+DESKTOP_LOCK = threading.Lock()
 
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
@@ -396,10 +453,102 @@ class UiaWorkerClient:
             pass
 
 
+class OcrWorkerClient:
+    """Persistent Windows.Media.Ocr worker (zero cold-start, zero pip dependencies)."""
+
+    def __init__(self) -> None:
+        self._proc: subprocess.Popen[str] | None = None
+        self._lock = threading.Lock()
+        self.lang: str = ""
+
+    def _ensure_started(self) -> bool:
+        if self._proc is not None and self._proc.poll() is None:
+            return True
+        if not os.path.exists(OCR_WORKER_SCRIPT):
+            return False
+        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            self._proc = subprocess.Popen(
+                [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    OCR_WORKER_SCRIPT,
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                encoding="utf-8",
+                creationflags=creation_flags,
+            )
+            assert self._proc.stdout is not None
+            ready_line = self._proc.stdout.readline().strip()
+            if not ready_line:
+                self.stop()
+                return False
+            info = json.loads(ready_line)
+            self.lang = str(info.get("lang", ""))
+            return bool(info.get("ready", False))
+        except Exception:
+            self.stop()
+            return False
+
+    def recognize(self, image_path: str, origin_x: int = 0, origin_y: int = 0, filter_text: str = "", max_items: int = 90) -> dict[str, Any]:
+        with self._lock:
+            if not self._ensure_started():
+                return {"ok": False, "count": 0, "lines": [], "error": "Windows.Media.Ocr worker unavailable"}
+            assert self._proc is not None and self._proc.stdin is not None and self._proc.stdout is not None
+            try:
+                payload = {
+                    "op": "ocr",
+                    "image_path": image_path,
+                    "origin_x": int(origin_x),
+                    "origin_y": int(origin_y),
+                    "filter": str(filter_text or ""),
+                    "max_items": max(1, min(200, int(max_items))),
+                }
+                self._proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
+                self._proc.stdin.flush()
+                line = self._proc.stdout.readline().strip()
+                if not line:
+                    self.stop()
+                    return {"ok": False, "count": 0, "lines": []}
+                return json.loads(line)
+            except Exception as exc:
+                self.stop()
+                return {"ok": False, "count": 0, "lines": [], "error": str(exc)}
+
+    def stop(self) -> None:
+        if self._proc is None:
+            return
+        proc = self._proc
+        self._proc = None
+        try:
+            if proc.poll() is None:
+                if proc.stdin:
+                    try:
+                        proc.stdin.write('{"op":"quit"}\n')
+                        proc.stdin.flush()
+                        proc.stdin.close()
+                    except Exception:
+                        pass
+                try:
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    proc.terminate()
+        except Exception:
+            pass
+
+
 OVERLAY = OverlayController()
 UIA = UiaWorkerClient()
+OCR = OcrWorkerClient()
 atexit.register(OVERLAY.hide)
 atexit.register(UIA.stop)
+atexit.register(OCR.stop)
 
 
 # ---------------------------------------------------------------------------
@@ -416,6 +565,14 @@ class DesktopState:
         self.temp_dir: str = os.path.join(tempfile.gettempdir(), "windows_desktop_mcp")
         os.makedirs(self.temp_dir, exist_ok=True)
         self.refs: dict[int, dict[str, Any]] = {}
+        self.snapshot_id: int = 0
+        self.snapshot_hwnd: int = 0
+        self.last_agent_cursor: tuple[int, int] | None = None
+
+    def next_snapshot(self, hwnd: int = 0) -> int:
+        self.snapshot_id += 1
+        self.snapshot_hwnd = int(hwnd or 0)
+        return self.snapshot_id
 
     def to_screen_coords(self, x: float, y: float, coord_space: str = "image") -> tuple[int, int]:
         space = (coord_space or "image").lower()
@@ -469,23 +626,59 @@ def _move_mouse_abs(sx: int, sy: int) -> None:
     _send_inputs([inp])
 
 
-def _glide_cursor(tx: int, ty: int, duration_ms: int = 200) -> None:
+def _is_escape_pressed() -> bool:
+    return bool(user32.GetAsyncKeyState(VK_ESCAPE) & 0x8000)
+
+
+def _check_user_takeover(expected_pos: tuple[int, int] | None = None, check_mouse: bool = True) -> None:
+    """Abort immediately if the human presses Esc or physically moves the mouse."""
+    if _is_escape_pressed():
+        raise UserAbortError("USER_CONTROL: Esc emergency kill-switch pressed")
+    if check_mouse and expected_pos is not None:
+        cx, cy = _get_cursor_pos()
+        dx = cx - expected_pos[0]
+        dy = cy - expected_pos[1]
+        if (dx * dx + dy * dy) ** 0.5 > USER_MOUSE_TAKEOVER_PX:
+            raise UserAbortError(
+                f"USER_CONTROL: physical mouse takeover detected (expected {expected_pos}, actual {(cx, cy)})"
+            )
+
+
+def _enforce_input_policy() -> dict[str, Any]:
+    active = _get_active_window_info()
+    allowed, reason = POLICY.check_input_allowed(active.get("process", ""), active.get("title", ""))
+    if not allowed:
+        raise PolicyRefusedError(reason)
+    return active
+
+
+def _glide_cursor(tx: int, ty: int, duration_ms: int = 200, guard_user: bool = True) -> None:
+    if guard_user:
+        _check_user_takeover(None, check_mouse=False)
     cx, cy = _get_cursor_pos()
     dist = ((tx - cx) ** 2 + (ty - cy) ** 2) ** 0.5
     if dist < 12 or duration_ms <= 0:
         user32.SetCursorPos(tx, ty)
+        STATE.last_agent_cursor = (tx, ty)
         return
     # Snappy yet clearly visible cubic ease-in-out (130ms..240ms)
     dur_ms = max(130, min(240, int(duration_ms * (0.65 + min(1.0, dist / 1500.0) * 0.55))))
     steps = max(10, min(18, dur_ms // 14))
     sleep_s = (dur_ms / 1000.0) / steps
+    prev_target = (cx, cy)
     for i in range(1, steps + 1):
+        if guard_user:
+            _check_user_takeover(prev_target, check_mouse=True)
         t = i / float(steps)
         e = 3 * t * t - 2 * t * t * t
-        _move_mouse_abs(int(round(cx + (tx - cx) * e)), int(round(cy + (ty - cy) * e)))
+        nx = int(round(cx + (tx - cx) * e))
+        ny = int(round(cy + (ty - cy) * e))
+        _move_mouse_abs(nx, ny)
+        prev_target = (nx, ny)
         time.sleep(sleep_s)
     # Exact physical pixel landing (eliminates 0..65535 rounding drift before click)
     user32.SetCursorPos(tx, ty)
+    STATE.last_agent_cursor = (tx, ty)
 
 
 def _get_window_title(hwnd: int) -> str:
@@ -814,16 +1007,141 @@ def _build_uia_snapshot(hwnd: int = 0, max_elements: int = 90, filter_text: str 
         idx += 1
 
     STATE.refs = refs
+    active = _get_active_window_info()
+    snap_id = STATE.next_snapshot(active.get("hwnd", 0))
     cx, cy = _get_cursor_pos()
     img_cx, img_cy = STATE.to_image_coords(cx, cy)
     return {
+        "snapshot_id": snap_id,
         "uia_mode": uia_res.get("mode", "unknown"),
-        "active_window": _get_active_window_info(),
+        "active_window": active,
         "cursor_image": [img_cx, img_cy],
         "overlay_active": OVERLAY.is_active,
         "elements_count": len(refs),
         "elements": compact_lines,
     }
+
+
+def _build_ocr_snapshot(
+    region: list[int] | None = None,
+    filter_text: str = "",
+    max_items: int = 90,
+    active_window_only: bool = True,
+) -> dict[str, Any]:
+    """Local Windows.Media.Ocr perception fallback (UIA -> OCR -> Screenshot) with clickable [1..N] refs."""
+    active = _get_active_window_info()
+    sw = int(user32.GetSystemMetrics(0)) or 1920
+    sh = int(user32.GetSystemMetrics(1)) or 1080
+    STATE.origin_x, STATE.origin_y = 0, 0
+    STATE.screen_w, STATE.screen_h = sw, sh
+    STATE.img_w = min(1280, sw)
+    STATE.img_h = int(round(sh * (STATE.img_w / max(1, sw))))
+
+    ox, oy = 0, 0
+    if region and len(region) == 4:
+        bbox = (int(region[0]), int(region[1]), int(region[2]), int(region[3]))
+        ox, oy = bbox[0], bbox[1]
+        img = ImageGrab.grab(bbox=bbox, all_screens=True)
+    elif active_window_only and active.get("rect"):
+        r = active["rect"]
+        x1 = max(0, min(sw - 1, int(r[0])))
+        y1 = max(0, min(sh - 1, int(r[1])))
+        x2 = max(x1 + 1, min(sw, int(r[2])))
+        y2 = max(y1 + 1, min(sh, int(r[3])))
+        ox, oy = x1, y1
+        img = ImageGrab.grab(bbox=(x1, y1, x2, y2), all_screens=False)
+    else:
+        img = ImageGrab.grab(all_screens=False)
+
+    ocr_img_path = os.path.join(STATE.temp_dir, "ocr_input.png")
+    img.convert("RGB").save(ocr_img_path, format="PNG")
+    ocr_res = OCR.recognize(ocr_img_path, origin_x=ox, origin_y=oy, filter_text=filter_text, max_items=max_items)
+    raw_lines = ocr_res.get("lines") or []
+    if isinstance(raw_lines, dict):
+        raw_lines = [raw_lines]
+
+    refs: dict[int, dict[str, Any]] = {}
+    compact_lines: list[str] = []
+    idx = 1
+    for item in raw_lines:
+        c = item.get("center")
+        r = item.get("rect")
+        txt = str(item.get("text", "")).strip()
+        if not txt or not (isinstance(c, list) and len(c) == 2 and isinstance(r, list) and len(r) == 4):
+            continue
+        cx, cy = int(c[0]), int(c[1])
+        icx, icy = STATE.to_image_coords(cx, cy)
+        ir1, ir2 = STATE.to_image_coords(int(r[0]), int(r[1]))
+        ir3, ir4 = STATE.to_image_coords(int(r[2]), int(r[3]))
+        refs[idx] = {
+            "ref": idx,
+            "type": "OcrText",
+            "name": txt,
+            "value": "",
+            "center_screen": [cx, cy],
+            "center_image": [icx, icy],
+            "rect_image": [ir1, ir2, ir3, ir4],
+        }
+        compact_lines.append(f'[{idx}] OcrText "{txt}" ({icx},{icy})')
+        idx += 1
+
+    STATE.refs = refs
+    snap_id = STATE.next_snapshot(active.get("hwnd", 0))
+    return {
+        "snapshot_id": snap_id,
+        "perception": "ocr",
+        "ocr_lang": ocr_res.get("lang", OCR.lang),
+        "active_window": active,
+        "elements_count": len(refs),
+        "elements": compact_lines,
+        "error": ocr_res.get("error", ""),
+    }
+
+
+def _expect_condition(
+    title_contains: str = "",
+    text_contains: str = "",
+    process: str = "",
+    timeout_ms: int = 3000,
+    poll_ms: int = 200,
+) -> dict[str, Any]:
+    """Verify observed UI state (confirmed vs unverified) after actions are sent."""
+    OVERLAY.status("Verifying expected state...")
+    start = time.monotonic()
+    deadline = start + max(0.2, min(15.0, timeout_ms / 1000.0))
+    poll_s = max(0.08, min(0.5, poll_ms / 1000.0))
+    t_needle = (title_contains or "").lower().strip()
+    txt_needle = (text_contains or "").lower().strip()
+    p_needle = (process or "").lower().strip()
+
+    while True:
+        _check_user_takeover(None, check_mouse=False)
+        active = _get_active_window_info()
+        title_ok = (not t_needle) or (t_needle in active.get("title", "").lower())
+        proc_ok = (not p_needle) or (p_needle in active.get("process", "").lower())
+        text_ok = True
+        if txt_needle and title_ok and proc_ok:
+            uia_txt = UIA.query({"op": "text", "hwnd": int(active.get("hwnd", 0)), "max_items": 200})
+            joined = " ".join(str(x) for x in (uia_txt.get("texts") or uia_txt.get("items") or []))
+            if not joined:
+                joined = json.dumps(uia_txt, ensure_ascii=False)
+            text_ok = txt_needle in joined.lower()
+        if title_ok and proc_ok and text_ok:
+            return {
+                "op": "expect",
+                "status": "confirmed",
+                "elapsed_ms": int((time.monotonic() - start) * 1000),
+                "active_window": active,
+            }
+        if time.monotonic() >= deadline:
+            return {
+                "op": "expect",
+                "status": "unverified",
+                "elapsed_ms": int((time.monotonic() - start) * 1000),
+                "expected": {"title_contains": title_contains, "text_contains": text_contains, "process": process},
+                "active_window": active,
+            }
+        time.sleep(poll_s)
 
 
 def _wait_for_window(title_contains: str, timeout_ms: int = 10000, poll_ms: int = 350) -> dict[str, Any]:
@@ -1048,9 +1366,11 @@ def _observe_desktop(
 
     STATE.refs = refs
     meta, b64 = _capture_screenshot(som_refs=refs if (annotate and refs) else None)
+    snap_id = STATE.next_snapshot(meta.get("active_window", {}).get("hwnd", 0))
+    meta["snapshot_id"] = snap_id
     meta["elements_count"] = len(refs)
     meta["elements"] = compact_lines
-    meta["hint"] = "Use op='click_ref' or op='type_ref' with ref=N in desktop_batch, or op='click_text'."
+    meta["hint"] = "Use op='click_ref' or op='type_ref' with ref=N (and optional snapshot_id) in desktop_batch, or op='click_text'."
     return meta, b64
 
 
@@ -1163,10 +1483,11 @@ TOOLS: list[dict[str, Any]] = [
                                 "type": "string",
                                 "enum": [
                                     "focus", "launch", "click_ref", "type_ref", "click_text",
-                                    "click", "move", "drag", "scroll", "type", "key", "wait", "wait_window", "wait_idle", "clipboard_set",
+                                    "click", "move", "drag", "scroll", "type", "key", "wait", "wait_window", "wait_idle", "expect", "clipboard_set",
                                 ],
                             },
-                            "ref": {"type": "integer", "description": "Element ref ID from desktop_observe."},
+                            "ref": {"type": "integer", "description": "Element ref ID from desktop_observe, desktop_batch(uia), or desktop_ocr."},
+                            "snapshot_id": {"type": "integer", "description": "Optional snapshot_id guard to prevent clicking stale refs."},
                             "x": {"type": "number"},
                             "y": {"type": "number"},
                             "start_x": {"type": "number"},
@@ -1178,6 +1499,9 @@ TOOLS: list[dict[str, Any]] = [
                             "horizontal": {"type": "boolean", "default": False},
                             "coord_space": {"type": "string", "enum": ["image", "normalized", "screen"], "default": "image"},
                             "text": {"type": "string"},
+                            "text_contains": {"type": "string", "description": "For op='expect': substring expected in visible UI text."},
+                            "process": {"type": "string", "description": "For op='expect': expected foreground process name."},
+                            "halt_on_fail": {"type": "boolean", "default": True, "description": "For op='expect': stop batch if unverified."},
                             "clear_first": {"type": "boolean", "default": False},
                             "press_enter": {"type": "boolean", "default": False},
                             "key": {"type": "string"},
@@ -1191,11 +1515,20 @@ TOOLS: list[dict[str, Any]] = [
                         "required": ["op"],
                     },
                 },
+                "snapshot_id": {
+                    "type": "integer",
+                    "description": "Optional snapshot_id guard for all click_ref/type_ref steps in this batch.",
+                },
+                "halt_on_popup": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Halt batch immediately if an unexpected window/popup steals foreground focus mid-batch.",
+                },
                 "return_mode": {
                     "type": "string",
-                    "enum": ["uia", "observe", "screenshot", "none"],
+                    "enum": ["uia", "ocr", "observe", "screenshot", "none"],
                     "default": "uia",
-                    "description": "Fast Text-First 'uia' (default: returns [1..N] UIA elements in JSON with ZERO image offload/2nd turn; auto-falls back to screenshot if 0 elements), 'observe' (Set-of-Mark image + refs), 'screenshot' (raw image), or 'none'.",
+                    "description": "Fast Text-First 'uia' (default: returns [1..N] UIA elements; auto-cascades to local Windows OCR then screenshot if 0 elements), 'ocr' (Windows.Media.Ocr refs), 'observe' (Set-of-Mark image + refs), 'screenshot' (raw image), or 'none'.",
                 },
                 "observe_after": {"type": "boolean", "default": False, "description": "Legacy alias for return_mode='observe'."},
                 "screenshot_after": {"type": "boolean", "default": False, "description": "Legacy alias for return_mode='screenshot'."},
@@ -1214,6 +1547,19 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "hwnd": {"type": "integer", "default": 0},
                 "max_items": {"type": "integer", "default": 250},
+            },
+        },
+    },
+    {
+        "name": "desktop_ocr",
+        "description": "Run local Windows.Media.Ocr on the active window (or region) to extract text lines with clickable [1..N] refs and snapshot_id. Useful for Canvas, Electron, RDP, or custom UIs with empty UIA trees.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "filter": {"type": "string", "default": "", "description": "Optional substring filter."},
+                "max_items": {"type": "integer", "default": 90},
+                "active_window_only": {"type": "boolean", "default": True},
+                "region": {"type": "array", "items": {"type": "integer"}, "minItems": 4, "maxItems": 4},
             },
         },
     },
@@ -1428,6 +1774,18 @@ def _with_optional_screenshot(
 
 
 def handle_tool_call(name: str, args: dict[str, Any]) -> list[dict[str, Any]]:
+    with DESKTOP_LOCK:
+        try:
+            return _handle_tool_call_unlocked(name, args)
+        except UserAbortError as exc:
+            OVERLAY.hide()
+            return [{"type": "text", "text": json.dumps({"ok": False, "status": "aborted_by_user", "reason": str(exc)}, ensure_ascii=False)}]
+        except PolicyRefusedError as exc:
+            OVERLAY.hide()
+            return [{"type": "text", "text": json.dumps({"ok": False, "status": "refused", "reason": str(exc)}, ensure_ascii=False)}]
+
+
+def _handle_tool_call_unlocked(name: str, args: dict[str, Any]) -> list[dict[str, Any]]:
     if name == "desktop_overlay":
         if bool(args.get("active", True)):
             OVERLAY.show(float(args.get("timeout_sec", 25.0)), str(args.get("status", "")))
@@ -1457,6 +1815,15 @@ def handle_tool_call(name: str, args: dict[str, Any]) -> list[dict[str, Any]]:
         )
         return [{"type": "text", "text": json.dumps(res, ensure_ascii=False)}]
 
+    if name == "desktop_ocr":
+        snap = _build_ocr_snapshot(
+            region=args.get("region"),
+            filter_text=str(args.get("filter", "")),
+            max_items=int(args.get("max_items", 90)),
+            active_window_only=bool(args.get("active_window_only", True)),
+        )
+        return [{"type": "text", "text": json.dumps(snap, ensure_ascii=False)}]
+
     if name == "desktop_ui_tree":
         res = UIA.query(
             {
@@ -1481,128 +1848,218 @@ def handle_tool_call(name: str, args: dict[str, Any]) -> list[dict[str, Any]]:
 
     if name == "desktop_batch":
         actions = args.get("actions") or []
+        batch_snap_id = args.get("snapshot_id")
+        halt_on_popup = bool(args.get("halt_on_popup", True))
         OVERLAY.show(status=f"Running batch ({len(actions)} steps)")
         results: list[dict[str, Any]] = []
-        for idx, act in enumerate(actions):
-            op = str(act.get("op", "")).lower()
-            if op == "focus":
-                OVERLAY.status(f"Focus {act.get('title_contains') or act.get('hwnd')}")
-                results.append(_focus_window(hwnd=act.get("hwnd"), title_contains=act.get("title_contains")))
-            elif op == "launch":
-                target = str(act["target"])
-                OVERLAY.status(f"Launch {target[:28]}")
-                cmd_args = act.get("args") or []
-                if cmd_args:
-                    subprocess.Popen([target, *[str(a) for a in cmd_args]], shell=False)
-                else:
-                    os.startfile(target)  # type: ignore[attr-defined]
-                results.append({"op": "launch", "target": target})
-            elif op == "click_ref":
-                ref_id = int(act["ref"])
-                if ref_id not in STATE.refs:
-                    raise ValueError(f"Unknown ref={ref_id}. Call desktop_observe first.")
-                entry = STATE.refs[ref_id]
-                cx, cy = entry["center_screen"]
-                res = _do_click_screen(cx, cy, str(act.get("button", "left")), int(act.get("clicks", 1)), label=f"[{ref_id}] {entry['name'][:20]}")
-                res["ref"] = ref_id
-                results.append(res)
-            elif op == "type_ref":
-                ref_id = int(act["ref"])
-                if ref_id not in STATE.refs:
-                    raise ValueError(f"Unknown ref={ref_id}. Call desktop_observe first.")
-                entry = STATE.refs[ref_id]
-                cx, cy = entry["center_screen"]
-                _do_click_screen(cx, cy, "left", 1, label=f"[{ref_id}] {entry['name'][:20]}")
-                time.sleep(0.06)
-                t_res = _do_type(str(act["text"]), bool(act.get("clear_first", False)), bool(act.get("press_enter", False)))
-                t_res["ref"] = ref_id
-                results.append(t_res)
-            elif op == "click_text":
-                results.append(
-                    _click_by_text(
-                        str(act["text"]),
-                        str(act.get("button", "left")),
-                        int(act.get("clicks", 1)),
-                        int(act.get("hwnd", 0)),
+        batch_status = "sent"
+        halted_reason = ""
+        interrupting_window: dict[str, Any] | None = None
+        expected_hwnd = int(_get_active_window_info().get("hwnd", 0))
+        STATE.last_agent_cursor = None
+        INPUT_OPS = {"click_ref", "type_ref", "click_text", "click", "move", "drag", "scroll", "type", "key"}
+
+        try:
+            for idx, act in enumerate(actions):
+                _check_user_takeover(STATE.last_agent_cursor, check_mouse=(STATE.last_agent_cursor is not None))
+                op = str(act.get("op", "")).lower()
+
+                if op in INPUT_OPS:
+                    active_now = _enforce_input_policy()
+                    cur_hwnd = int(active_now.get("hwnd", 0))
+                    if halt_on_popup and expected_hwnd and cur_hwnd and cur_hwnd != expected_hwnd and idx > 0:
+                        batch_status = "halted_popup"
+                        halted_reason = f"Foreground window changed unexpectedly before step {idx} ({op})"
+                        interrupting_window = active_now
+                        break
+
+                if op == "focus":
+                    OVERLAY.status(f"Focus {act.get('title_contains') or act.get('hwnd')}")
+                    f_res = _focus_window(hwnd=act.get("hwnd"), title_contains=act.get("title_contains"))
+                    expected_hwnd = int(f_res.get("focused_hwnd", 0))
+                    results.append(f_res)
+                elif op == "launch":
+                    target = str(act["target"])
+                    OVERLAY.status(f"Launch {target[:28]}")
+                    cmd_args = act.get("args") or []
+                    if cmd_args:
+                        subprocess.Popen([target, *[str(a) for a in cmd_args]], shell=False)
+                    else:
+                        os.startfile(target)  # type: ignore[attr-defined]
+                    expected_hwnd = 0  # Allow new window to take focus
+                    results.append({"op": "launch", "target": target})
+                elif op == "click_ref":
+                    req_snap = act.get("snapshot_id", batch_snap_id)
+                    if req_snap is not None and int(req_snap) != STATE.snapshot_id:
+                        batch_status = "refused"
+                        halted_reason = f"Stale snapshot_id={req_snap} (current={STATE.snapshot_id}). Re-observe first."
+                        break
+                    ref_id = int(act["ref"])
+                    if ref_id not in STATE.refs:
+                        raise ValueError(f"Unknown ref={ref_id}. Call desktop_observe or desktop_ocr first.")
+                    entry = STATE.refs[ref_id]
+                    cx, cy = entry["center_screen"]
+                    res = _do_click_screen(cx, cy, str(act.get("button", "left")), int(act.get("clicks", 1)), label=f"[{ref_id}] {entry['name'][:20]}")
+                    res["ref"] = ref_id
+                    res["snapshot_id"] = STATE.snapshot_id
+                    results.append(res)
+                elif op == "type_ref":
+                    req_snap = act.get("snapshot_id", batch_snap_id)
+                    if req_snap is not None and int(req_snap) != STATE.snapshot_id:
+                        batch_status = "refused"
+                        halted_reason = f"Stale snapshot_id={req_snap} (current={STATE.snapshot_id}). Re-observe first."
+                        break
+                    ref_id = int(act["ref"])
+                    if ref_id not in STATE.refs:
+                        raise ValueError(f"Unknown ref={ref_id}. Call desktop_observe or desktop_ocr first.")
+                    entry = STATE.refs[ref_id]
+                    cx, cy = entry["center_screen"]
+                    _do_click_screen(cx, cy, "left", 1, label=f"[{ref_id}] {entry['name'][:20]}")
+                    time.sleep(0.06)
+                    t_res = _do_type(str(act["text"]), bool(act.get("clear_first", False)), bool(act.get("press_enter", False)))
+                    t_res["ref"] = ref_id
+                    t_res["snapshot_id"] = STATE.snapshot_id
+                    results.append(t_res)
+                elif op == "click_text":
+                    results.append(
+                        _click_by_text(
+                            str(act["text"]),
+                            str(act.get("button", "left")),
+                            int(act.get("clicks", 1)),
+                            int(act.get("hwnd", 0)),
+                        )
                     )
-                )
-            elif op == "click":
-                results.append(
-                    _do_click(
-                        float(act["x"]),
-                        float(act["y"]),
-                        str(act.get("button", "left")),
-                        int(act.get("clicks", 1)),
-                        str(act.get("coord_space", "image")),
+                elif op == "click":
+                    results.append(
+                        _do_click(
+                            float(act["x"]),
+                            float(act["y"]),
+                            str(act.get("button", "left")),
+                            int(act.get("clicks", 1)),
+                            str(act.get("coord_space", "image")),
+                        )
                     )
-                )
-            elif op == "move":
-                sx, sy = STATE.to_screen_coords(
-                    float(act["x"]), float(act["y"]), str(act.get("coord_space", "image"))
-                )
-                _glide_cursor(sx, sy, duration_ms=50)
-                results.append({"op": "move", "screen_pos": [sx, sy]})
-            elif op == "drag":
-                results.append(
-                    _do_drag(
-                        float(act["start_x"]),
-                        float(act["start_y"]),
-                        float(act["end_x"]),
-                        float(act["end_y"]),
-                        str(act.get("button", "left")),
-                        int(act.get("ms", 250)),
-                        str(act.get("coord_space", "image")),
+                elif op == "move":
+                    sx, sy = STATE.to_screen_coords(
+                        float(act["x"]), float(act["y"]), str(act.get("coord_space", "image"))
                     )
-                )
-            elif op == "scroll":
-                results.append(
-                    _do_scroll(
-                        int(act["clicks"]),
-                        float(act["x"]) if "x" in act else None,
-                        float(act["y"]) if "y" in act else None,
-                        bool(act.get("horizontal", False)),
-                        str(act.get("coord_space", "image")),
+                    _glide_cursor(sx, sy, duration_ms=50)
+                    results.append({"op": "move", "screen_pos": [sx, sy]})
+                elif op == "drag":
+                    results.append(
+                        _do_drag(
+                            float(act["start_x"]),
+                            float(act["start_y"]),
+                            float(act["end_x"]),
+                            float(act["end_y"]),
+                            str(act.get("button", "left")),
+                            int(act.get("ms", 250)),
+                            str(act.get("coord_space", "image")),
+                        )
                     )
-                )
-            elif op == "type":
-                results.append(
-                    _do_type(
-                        str(act["text"]),
-                        bool(act.get("clear_first", False)),
-                        bool(act.get("press_enter", False)),
+                elif op == "scroll":
+                    results.append(
+                        _do_scroll(
+                            int(act["clicks"]),
+                            float(act["x"]) if "x" in act else None,
+                            float(act["y"]) if "y" in act else None,
+                            bool(act.get("horizontal", False)),
+                            str(act.get("coord_space", "image")),
+                        )
                     )
-                )
-            elif op == "key":
-                key = str(act["key"])
-                repeat = max(1, min(20, int(act.get("repeat", 1))))
-                OVERLAY.status(f"Key {key}")
-                for i in range(repeat):
-                    _press_combo(key)
-                    if i + 1 < repeat:
-                        time.sleep(0.04)
-                results.append({"op": "key", "key": key, "repeat": repeat})
-            elif op == "wait":
-                ms = max(20, min(15000, int(act.get("ms", 250))))
-                time.sleep(ms / 1000.0)
-                results.append({"op": "wait", "ms": ms})
-            elif op == "wait_window":
-                results.append(
-                    _wait_for_window(
+                elif op == "type":
+                    results.append(
+                        _do_type(
+                            str(act["text"]),
+                            bool(act.get("clear_first", False)),
+                            bool(act.get("press_enter", False)),
+                        )
+                    )
+                elif op == "key":
+                    key = str(act["key"])
+                    repeat = max(1, min(20, int(act.get("repeat", 1))))
+                    OVERLAY.status(f"Key {key}")
+                    for i in range(repeat):
+                        _press_combo(key)
+                        if i + 1 < repeat:
+                            time.sleep(0.04)
+                    if key.lower() in ("alt+tab", "win", "windows", "lwin"):
+                        expected_hwnd = 0
+                    results.append({"op": "key", "key": key, "repeat": repeat})
+                elif op == "wait":
+                    ms = max(20, min(15000, int(act.get("ms", 250))))
+                    time.sleep(ms / 1000.0)
+                    results.append({"op": "wait", "ms": ms})
+                elif op == "wait_window":
+                    w_res = _wait_for_window(
                         str(act.get("title_contains") or act.get("text") or ""),
                         int(act.get("ms", 10000)),
                     )
-                )
-            elif op == "wait_idle":
-                results.append(_wait_idle(int(act.get("ms", 4000))))
-            elif op == "clipboard_set":
-                text = str(act.get("text", ""))
-                _clipboard_set(text)
-                results.append({"op": "clipboard_set", "length": len(text)})
-            else:
-                raise ValueError(f"Unknown batch op at index {idx}: {op!r}")
-
-        if not bool(args.get("keep_overlay", True)):
+                    if w_res.get("found") and w_res.get("matched"):
+                        expected_hwnd = int(w_res["matched"].get("hwnd", 0))
+                    results.append(w_res)
+                elif op == "wait_idle":
+                    results.append(_wait_idle(int(act.get("ms", 4000))))
+                elif op == "expect":
+                    ex_res = _expect_condition(
+                        title_contains=str(act.get("title_contains") or ""),
+                        text_contains=str(act.get("text_contains") or act.get("text") or ""),
+                        process=str(act.get("process") or ""),
+                        timeout_ms=int(act.get("ms", 3000)),
+                    )
+                    results.append(ex_res)
+                    if ex_res["status"] == "confirmed":
+                        batch_status = "confirmed"
+                    else:
+                        batch_status = "unverified"
+                        if bool(act.get("halt_on_fail", True)):
+                            halted_reason = f"Expectation failed at step {idx}"
+                            break
+                elif op == "clipboard_set":
+                    text = str(act.get("text", ""))
+                    _clipboard_set(text)
+                    results.append({"op": "clipboard_set", "length": len(text)})
+                else:
+                    raise ValueError(f"Unknown batch op at index {idx}: {op!r}")
+        except UserAbortError as exc:
             OVERLAY.hide()
+            return [{
+                "type": "text",
+                "text": json.dumps({
+                    "ok": False,
+                    "status": "aborted_by_user",
+                    "reason": str(exc),
+                    "executed": len(results),
+                    "steps": results,
+                }, ensure_ascii=False),
+            }]
+        except PolicyRefusedError as exc:
+            OVERLAY.hide()
+            return [{
+                "type": "text",
+                "text": json.dumps({
+                    "ok": False,
+                    "status": "refused",
+                    "reason": str(exc),
+                    "executed": len(results),
+                    "steps": results,
+                }, ensure_ascii=False),
+            }]
+
+        if not bool(args.get("keep_overlay", True)) or batch_status in ("halted_popup", "refused", "unverified"):
+            OVERLAY.hide()
+
+        ok_flag = batch_status in ("sent", "confirmed")
+        base_payload: dict[str, Any] = {
+            "ok": ok_flag,
+            "status": batch_status,
+            "executed": len(results),
+            "steps": results,
+        }
+        if halted_reason:
+            base_payload["reason"] = halted_reason
+        if interrupting_window is not None:
+            base_payload["interrupting_window"] = interrupting_window
 
         delay_ms = int(args.get("delay_ms", 180))
         raw_mode = args.get("return_mode")
@@ -1618,7 +2075,7 @@ def handle_tool_call(name: str, args: dict[str, Any]) -> list[dict[str, Any]]:
             mode = "uia"
 
         if mode == "none":
-            return [{"type": "text", "text": json.dumps({"ok": True, "executed": len(results), "steps": results}, ensure_ascii=False)}]
+            return [{"type": "text", "text": json.dumps(base_payload, ensure_ascii=False)}]
 
         if delay_ms > 0:
             time.sleep(delay_ms / 1000.0)
@@ -1626,21 +2083,29 @@ def handle_tool_call(name: str, args: dict[str, Any]) -> list[dict[str, Any]]:
         if mode == "uia":
             snap = _build_uia_snapshot()
             if snap["elements_count"] > 0:
-                payload = {"ok": True, "executed": len(results), "steps": results, "uia": snap}
-                return [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}]
-            # Auto-fallback to screenshot when window exposes 0 UIA elements (canvas/game/custom UI)
+                base_payload["uia"] = snap
+                return [{"type": "text", "text": json.dumps(base_payload, ensure_ascii=False)}]
+            # Tiered perception cascade: UIA (0 elements) -> local Windows OCR -> Screenshot
+            ocr_snap = _build_ocr_snapshot()
+            if ocr_snap["elements_count"] > 0:
+                base_payload["ocr"] = ocr_snap
+                return [{"type": "text", "text": json.dumps(base_payload, ensure_ascii=False)}]
             mode = "screenshot"
+
+        if mode == "ocr":
+            base_payload["ocr"] = _build_ocr_snapshot()
+            return [{"type": "text", "text": json.dumps(base_payload, ensure_ascii=False)}]
 
         if mode == "observe":
             meta, b64 = _observe_desktop(annotate=not bool(args.get("grid", False)))
-            payload = {"ok": True, "executed": len(results), "steps": results, "observation": meta}
+            base_payload["observation"] = meta
             return [
-                {"type": "text", "text": json.dumps(payload, ensure_ascii=False)},
+                {"type": "text", "text": json.dumps(base_payload, ensure_ascii=False)},
                 {"type": "image", "data": b64, "mimeType": "image/jpeg"},
             ]
 
         return _with_optional_screenshot(
-            {"ok": True, "executed": len(results), "steps": results},
+            base_payload,
             True,
             0,
             bool(args.get("grid", False)),
@@ -1660,6 +2125,7 @@ def handle_tool_call(name: str, args: dict[str, Any]) -> list[dict[str, Any]]:
         ]
 
     if name == "desktop_click":
+        _enforce_input_policy()
         OVERLAY.show()
         res = _do_click(
             float(args["x"]),
@@ -1701,6 +2167,7 @@ def handle_tool_call(name: str, args: dict[str, Any]) -> list[dict[str, Any]]:
         return _with_optional_screenshot(res, bool(args.get("screenshot_after", True)), 200)
 
     if name == "desktop_type":
+        _enforce_input_policy()
         OVERLAY.show()
         res = _do_type(
             str(args["text"]),
@@ -1711,6 +2178,7 @@ def handle_tool_call(name: str, args: dict[str, Any]) -> list[dict[str, Any]]:
         return _with_optional_screenshot(res, bool(args.get("screenshot_after", False)), 150)
 
     if name == "desktop_key":
+        _enforce_input_policy()
         OVERLAY.show()
         key = str(args["key"])
         repeat = max(1, min(20, int(args.get("repeat", 1))))
@@ -1799,7 +2267,7 @@ def main() -> None:
                         "result": {
                             "protocolVersion": proto,
                             "capabilities": {"tools": {"listChanged": False}},
-                            "serverInfo": {"name": "windows-desktop-mcp", "version": "4.1.0"},
+                            "serverInfo": {"name": "windows-desktop-mcp", "version": "4.2.0"},
                         },
                     }
                 )

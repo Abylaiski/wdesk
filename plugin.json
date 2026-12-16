@@ -1,7 +1,7 @@
 {
   "name": "windows-desktop",
   "displayName": "Windows Desktop Control",
-  "version": "4.1.0",
+  "version": "4.2.0",
   "description": "Local Windows desktop control plugin for Antigravity: Win32 SendInput with hardware scan codes, cached UI Automation (document-first), Set-of-Mark tagging, batched actions, and a click-through border overlay.",
   "author": {
     "name": "Abylai B.",
