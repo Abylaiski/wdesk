@@ -26,6 +26,19 @@ Most desktop automation MCP servers take a full-screen screenshot after every cl
 - **Layout-independent input & DPI-aware clicks**: Hardware scan codes (`KEYEVENTF_SCANCODE` via `MapVirtualKeyW`) keep hotkeys (`Ctrl+C`, `Ctrl+L`, `Ctrl+T`) working identically on Cyrillic and Latin layouts. Text uses `KEYEVENTF_UNICODE`. Both Python and PowerShell enable Per-Monitor DPI Awareness V2 (`SetProcessDpiAwarenessContext(-4)`), gliding via `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK` and landing with exact `SetCursorPos`.
 - **Click-through live overlay (`overlay.py`)**: A `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE` Win32 window draws the red control border, status pill, click pulse rings, and guidance annotations while staying excluded from screen capture (`WDA_EXCLUDEFROMCAPTURE`).
 
+## How it compares
+
+| Capability | `windows-desktop-mcp` | OpenAI Skydive | Typical screenshot MCP |
+|---|---|---|---|
+| Windows 10 / 11 support | Native (Win32 + UIA + WinRT OCR) | Not yet (macOS only at launch) | Partial / coordinate-only |
+| Client & model lock-in | Any stdio MCP client & any LLM | ChatGPT Pro / Business only | Usually any LLM |
+| Perception path | Cached UIA -> local OCR -> JPEG | Proprietary video stream | Full screenshot every step |
+| Non-Latin keyboard layouts | Hardware scan codes + Unicode | Native | Often breaks on RU/non-US |
+| On-screen guidance annotations | `desktop_annotate` (box/circle/label) | Built-in | None |
+| Instant human takeover | `Esc` / >65 px mouse abort | `Esc` x2 / mouse takeover | Usually none |
+| Dependencies | Python stdlib + `Pillow` | Proprietary desktop app | PyAutoGUI / Tesseract / Node |
+| License | MIT (free, local) | Proprietary paid subscription | Varies |
+
 ## Architecture
 
 ```text
@@ -139,6 +152,24 @@ python -m unittest discover -s tests -v
 - **UIPI (User Interface Privilege Isolation)**: A non-elevated MCP server cannot inject input into elevated (Administrator) windows, UAC prompts, or `CredentialUIBroker.exe` (Windows Security / Windows Hello). Windows drops those `SendInput` events silently.
 - **Canvas / DirectX apps**: Games and custom-rendered canvases do not expose UIA elements; `desktop_batch` cascades to local OCR and then screenshot mode in those windows.
 - **Overlay auto-hide**: If a client crashes or forgets `keep_overlay: false`, `overlay.py` exits automatically after 25 seconds of inactivity or when stdin closes.
+
+## FAQ
+
+**Does any screen data leave my machine?**
+The MCP server itself has zero network code and runs strictly over local `stdio`. What gets sent to an LLM depends solely on the MCP client and model provider you configure (including local models).
+
+**Why not PyAutoGUI or Tesseract?**
+PyAutoGUI relies on virtual-key lookups that break on Cyrillic/non-US layouts and has no UIA tree or takeover guard. Tesseract adds a heavy external binary install. Windows 10/11 already ships `UIAutomationClient` and `Windows.Media.Ocr` locally.
+
+**Can I use this with Claude Desktop, Cursor, or Windsurf instead of Antigravity?**
+Yes. Run `.\install.ps1 -Client claude` for Claude Desktop, or `.\install.ps1 -Client print` to copy the stdio JSON block into Cursor, Windsurf, Cline, or any MCP client.
+
+**How do I stop the agent mid-action?**
+Press `Esc` or move your mouse more than 65 px. The server aborts immediately with `status: "aborted_by_user"` and hides the red border.
+
+## Contributing & Security
+
+See [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), and [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 
