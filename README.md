@@ -9,6 +9,10 @@ Local Windows 10/11 desktop control MCP server and Antigravity plugin. Built dir
 
 Works with **Google Antigravity**, **Claude Desktop**, **Cursor**, and any stdio MCP client.
 
+<p align="center">
+  <img src="assets/demo.gif" alt="windows-desktop-mcp live demo: red control overlay, UIA highlight and circle annotations, batched Calculator clicks, and Unicode Notepad typing" width="820">
+</p>
+
 ## Why this exists
 
 Most desktop automation MCP servers take a full-screen screenshot after every click, send virtual-key events that break on non-Latin keyboard layouts, and guess coordinates from downscaled images. On a 1440p or 4K monitor, that turns basic multi-step tasks into slow, fragile loops.

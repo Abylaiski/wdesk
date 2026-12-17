@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import ctypes
 from ctypes import wintypes
+import os
 import sys
 import threading
 import time
@@ -379,10 +380,11 @@ def main() -> None:
         sys.exit(1)
 
     user32.SetLayeredWindowAttributes(hwnd, key_color, 238, LWA_COLORKEY | LWA_ALPHA)
-    try:
-        user32.SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
-    except Exception:
-        pass
+    if os.environ.get("WINDOWS_DESKTOP_OVERLAY_CAPTURE", "") != "1":
+        try:
+            user32.SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
+        except Exception:
+            pass
 
     user32.SetTimer(hwnd, 1, 60, None)
 
