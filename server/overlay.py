@@ -179,6 +179,11 @@ ANNOTATION_COLORS: dict[str, tuple[int, int]] = {
 
 
 def main() -> None:
+    if hasattr(sys.stdin, "reconfigure"):
+        try:
+            sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
     parser = argparse.ArgumentParser()
     parser.add_argument("--border", type=int, default=6)
     parser.add_argument("--timeout", type=float, default=25.0)
@@ -186,8 +191,12 @@ def main() -> None:
     parser.add_argument("--no-border", action="store_true")
     args = parser.parse_args()
 
-    w = int(user32.GetSystemMetrics(0)) or 1920
-    h = int(user32.GetSystemMetrics(1)) or 1080
+    pw = int(user32.GetSystemMetrics(0)) or 1920
+    ph = int(user32.GetSystemMetrics(1)) or 1080
+    vx = int(user32.GetSystemMetrics(76))  # SM_XVIRTUALSCREEN
+    vy = int(user32.GetSystemMetrics(77))  # SM_YVIRTUALSCREEN
+    vw = int(user32.GetSystemMetrics(78)) or pw  # SM_CXVIRTUALSCREEN
+    vh = int(user32.GetSystemMetrics(79)) or ph  # SM_CYVIRTUALSCREEN
     border = max(2, args.border)
 
     key_color = _rgb(1, 1, 1)
@@ -226,34 +235,35 @@ def main() -> None:
                 badge_brush = gdi32.CreateSolidBrush(badge_bg)
                 font = gdi32.CreateFontW(-15, 0, 0, 0, 700, 0, 0, 0, 0, 0, 0, 5, 0, "Segoe UI")
                 try:
-                    full = wintypes.RECT(0, 0, w, h)
+                    full = wintypes.RECT(0, 0, vw, vh)
                     user32.FillRect(hdc, ctypes.byref(full), bg_brush)
 
                     if show_border:
-                        # Outer red frame
+                        # Outer red frame around primary monitor (translated into virtual-desktop window coords)
+                        ox, oy = -vx, -vy
                         for r in (
-                            wintypes.RECT(0, 0, w, border),
-                            wintypes.RECT(0, h - border, w, h),
-                            wintypes.RECT(0, 0, border, h),
-                            wintypes.RECT(w - border, 0, w, h),
+                            wintypes.RECT(ox, oy, ox + pw, oy + border),
+                            wintypes.RECT(ox, oy + ph - border, ox + pw, oy + ph),
+                            wintypes.RECT(ox, oy, ox + border, oy + ph),
+                            wintypes.RECT(ox + pw - border, oy, ox + pw, oy + ph),
                         ):
                             user32.FillRect(hdc, ctypes.byref(r), outer_brush)
 
                         # Bright inner 2px accent
                         inner_t = 2
                         for r in (
-                            wintypes.RECT(border, border, w - border, border + inner_t),
-                            wintypes.RECT(border, h - border - inner_t, w - border, h - border),
-                            wintypes.RECT(border, border, border + inner_t, h - border),
-                            wintypes.RECT(w - border - inner_t, border, w - border, h - border),
+                            wintypes.RECT(ox + border, oy + border, ox + pw - border, oy + border + inner_t),
+                            wintypes.RECT(ox + border, oy + ph - border - inner_t, ox + pw - border, oy + ph - border),
+                            wintypes.RECT(ox + border, oy + border, ox + border + inner_t, oy + ph - border),
+                            wintypes.RECT(ox + pw - border - inner_t, oy + border, ox + pw - border, oy + ph - border),
                         ):
                             user32.FillRect(hdc, ctypes.byref(r), inner_brush)
 
-                        # Dynamic top-center status pill
+                        # Dynamic top-center status pill on primary monitor
                         pill_w = max(220, min(520, len(label) * 9 + 40))
                         pill_h = 26
-                        px = (w - pill_w) // 2
-                        pill = wintypes.RECT(px, border, px + pill_w, border + pill_h)
+                        px = ox + (pw - pill_w) // 2
+                        pill = wintypes.RECT(px, oy + border, px + pill_w, oy + border + pill_h)
                         user32.FillRect(hdc, ctypes.byref(pill), badge_brush)
 
                         old_font = gdi32.SelectObject(hdc, font)
@@ -262,7 +272,7 @@ def main() -> None:
                         user32.DrawTextW(hdc, label, -1, ctypes.byref(pill), DT_CENTER | DT_VCENTER | DT_SINGLELINE)
                         gdi32.SelectObject(hdc, old_font)
 
-                    # On-screen visual annotations (highlight boxes / circles + callout labels)
+                    # On-screen visual annotations (highlight boxes / circles + callout labels across all monitors)
                     if annotations:
                         null_brush = gdi32.GetStockObject(NULL_BRUSH)
                         old_font = gdi32.SelectObject(hdc, font)
@@ -276,13 +286,13 @@ def main() -> None:
                             kind = ann["kind"]
                             coords = ann["coords"]
                             if kind == "rect":
-                                x1, y1, x2, y2 = coords
+                                x1, y1, x2, y2 = coords[0] - vx, coords[1] - vy, coords[2] - vx, coords[3] - vy
                                 gdi32.Rectangle(hdc, x1, y1, x2, y2)
-                                anchor_x, anchor_y = x1, y1
+                                anchor_x, anchor_y, bottom_y = x1, y1, y2
                             else:
-                                cx, cy, rad = coords
+                                cx, cy, rad = coords[0] - vx, coords[1] - vy, coords[2]
                                 gdi32.Ellipse(hdc, cx - rad, cy - rad, cx + rad, cy + rad)
-                                anchor_x, anchor_y = cx - rad, cy - rad
+                                anchor_x, anchor_y, bottom_y = cx - rad, cy - rad, cy + rad
                             gdi32.SelectObject(hdc, old_p)
                             gdi32.SelectObject(hdc, old_b)
                             gdi32.DeleteObject(pen)
@@ -291,11 +301,11 @@ def main() -> None:
                             if cap:
                                 cap_w = max(90, min(460, len(cap) * 9 + 24))
                                 cap_h = 26
-                                lx = max(border + 4, min(w - cap_w - border - 4, anchor_x))
+                                lx = max(border + 4, min(vw - cap_w - border - 4, anchor_x))
                                 ly = anchor_y - cap_h - 6
                                 if ly < border + 4:
-                                    ly = (coords[3] if kind == "rect" else coords[1] + coords[2]) + 6
-                                ly = max(border + 4, min(h - cap_h - border - 4, ly))
+                                    ly = bottom_y + 6
+                                ly = max(border + 4, min(vh - cap_h - border - 4, ly))
                                 cap_rect = wintypes.RECT(lx, ly, lx + cap_w, ly + cap_h)
                                 cap_brush = gdi32.CreateSolidBrush(fill_col)
                                 try:
@@ -305,16 +315,17 @@ def main() -> None:
                                     gdi32.DeleteObject(cap_brush)
                         gdi32.SelectObject(hdc, old_font)
 
-                    # Click pulse rings
+                    # Click pulse rings (virtual-desktop aware)
                     if pulses:
                         null_brush = gdi32.GetStockObject(NULL_BRUSH)
                         old_b = gdi32.SelectObject(hdc, null_brush)
                         for cx, cy, ts in pulses:
                             age = now - ts
                             radius = int(10 + age * 48)
+                            lcx, lcy = cx - vx, cy - vy
                             pen = gdi32.CreatePen(PS_SOLID, 3, pulse_color)
                             old_p = gdi32.SelectObject(hdc, pen)
-                            gdi32.Ellipse(hdc, cx - radius, cy - radius, cx + radius, cy + radius)
+                            gdi32.Ellipse(hdc, lcx - radius, lcy - radius, lcx + radius, lcy + radius)
                             gdi32.SelectObject(hdc, old_p)
                             gdi32.DeleteObject(pen)
                         gdi32.SelectObject(hdc, old_b)
@@ -362,7 +373,7 @@ def main() -> None:
     ex_style = WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE
     hwnd = user32.CreateWindowExW(
         ex_style, cls_name, "AI Desktop Control Overlay", WS_POPUP | WS_VISIBLE,
-        0, 0, w, h, None, None, hinst, None,
+        vx, vy, vw, vh, None, None, hinst, None,
     )
     if not hwnd:
         sys.exit(1)

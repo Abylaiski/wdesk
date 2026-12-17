@@ -2,6 +2,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -136,6 +137,10 @@ class DesktopMcpV51Tests(unittest.TestCase):
 
     def test_mcp_stdio_jsonrpc_protocol(self):
         server_path = os.path.join(ROOT, "server", "windows_desktop_mcp.py")
+        # Force worst-case Windows codepage (cp1252, PYTHONUTF8=0) to prove server reconfigures stdio to UTF-8
+        env = os.environ.copy()
+        env["PYTHONIOENCODING"] = "cp1252"
+        env["PYTHONUTF8"] = "0"
         proc = subprocess.Popen(
             [sys.executable, "-u", server_path],
             stdin=subprocess.PIPE,
@@ -143,6 +148,7 @@ class DesktopMcpV51Tests(unittest.TestCase):
             stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
+            env=env,
         )
         assert proc.stdin is not None and proc.stdout is not None
         try:
@@ -169,17 +175,73 @@ class DesktopMcpV51Tests(unittest.TestCase):
             self.assertEqual(responses[3]["error"]["code"], -32601)
             self.assertEqual(responses[4]["error"]["code"], -32700)
         finally:
-            try:
-                proc.wait(timeout=3.0)
-            except Exception:
-                proc.terminate()
+            if proc.poll() is None:
+                try:
+                    proc.wait(timeout=3.0)
+                except Exception:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
             if proc.stdout:
                 proc.stdout.close()
             if proc.stderr:
                 proc.stderr.close()
 
+    def test_annotate_and_click_text_ocr_fallback_preserve_state_refs(self):
+        original_refs = {
+            7: {"ref": 7, "name": "KeepMe", "center_screen": [500, 500], "rect_screen": [480, 490, 520, 510]}
+        }
+        mcp.STATE.refs = dict(original_refs)
+        mcp.STATE.snapshot_id = 42
+
+        fake_ocr_snap = {
+            "snapshot_id": 42,
+            "perception": "ocr",
+            "elements_count": 1,
+            "elements": ['[1] OcrText "Settings" (100,100)'],
+            "_refs": {
+                1: {
+                    "ref": 1,
+                    "type": "OcrText",
+                    "name": "Settings",
+                    "center_screen": [200, 200],
+                    "rect_screen": [160, 185, 240, 215],
+                }
+            },
+        }
+        with mock.patch.object(mcp.UIA, "query", return_value={"nodes": []}), \
+             mock.patch.object(mcp, "_build_ocr_snapshot", return_value=fake_ocr_snap) as m_ocr, \
+             mock.patch.object(mcp.OVERLAY, "show"), \
+             mock.patch.object(mcp.OVERLAY, "annotate_rect"), \
+             mock.patch.object(mcp, "_do_click_screen", return_value={"op": "click", "changed": True}):
+            res_ann = mcp._do_annotate(text="Settings", color="green")
+            self.assertEqual(res_ann["source"], "ocr")
+            self.assertEqual(mcp.STATE.refs, original_refs)
+            self.assertEqual(mcp.STATE.snapshot_id, 42)
+            self.assertFalse(m_ocr.call_args.kwargs.get("mutate_state", True))
+
+            res_clk = mcp._click_by_text("Settings")
+            self.assertEqual(res_clk["source"], "ocr")
+            self.assertEqual(mcp.STATE.refs, original_refs)
+            self.assertEqual(mcp.STATE.snapshot_id, 42)
+            self.assertFalse(m_ocr.call_args.kwargs.get("mutate_state", True))
+
+    def test_desktop_annotate_uia_node_without_rect_does_not_crash(self):
+        with mock.patch.object(
+            mcp.UIA,
+            "query",
+            return_value={"nodes": [{"name": "NoRectBtn", "type": "Button", "center": [400, 300]}]},
+        ), mock.patch.object(mcp.OVERLAY, "show"), mock.patch.object(mcp.OVERLAY, "annotate_rect") as m_rect:
+            res = mcp._do_annotate(text="NoRectBtn", action="highlight")
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["source"], "uia")
+            self.assertEqual(res["rect_screen"], [360, 282, 440, 318])
+            m_rect.assert_called_once()
+
     def test_overlay_ipc_annotations_and_clean_exit(self):
         overlay_path = os.path.join(ROOT, "server", "overlay.py")
+        env = os.environ.copy()
+        env["PYTHONIOENCODING"] = "cp1252"
+        env["PYTHONUTF8"] = "0"
         proc = subprocess.Popen(
             [sys.executable, "-u", overlay_path, "--no-border", "--timeout", "5"],
             stdin=subprocess.PIPE,
@@ -187,13 +249,15 @@ class DesktopMcpV51Tests(unittest.TestCase):
             stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
+            env=env,
         )
         assert proc.stdin is not None
         try:
             proc.stdin.write("annotate_rect 100 100 220 140 1.0 amber Test Box\n")
+            proc.stdin.write("annotate_rect -400 100 -200 160 1.0 cyan Привет — MultiMonitor\n")
             proc.stdin.write("annotate_circle 300 300 24 1.0 cyan Test Circle\n")
             proc.stdin.write("border on\n")
-            proc.stdin.write("status Testing\n")
+            proc.stdin.write("status Testing ● Unicode\n")
             proc.stdin.write("clear_annotations\n")
             proc.stdin.write("quit\n")
             proc.stdin.flush()
@@ -204,11 +268,38 @@ class DesktopMcpV51Tests(unittest.TestCase):
             self.assertEqual(stderr.strip(), "")
         finally:
             if proc.poll() is None:
-                proc.terminate()
+                proc.kill()
+                proc.wait(timeout=2.0)
             if proc.stdout:
                 proc.stdout.close()
             if proc.stderr:
                 proc.stderr.close()
+
+    def test_install_ps1_claude_client_merges_without_bom(self):
+        install_path = os.path.join(ROOT, "install.ps1")
+        with tempfile.TemporaryDirectory() as tmp:
+            claude_dir = os.path.join(tmp, "Claude")
+            os.makedirs(claude_dir, exist_ok=True)
+            cfg_path = os.path.join(claude_dir, "claude_desktop_config.json")
+            with open(cfg_path, "w", encoding="utf-8") as f:
+                json.dump({"mcpServers": {"existing-server": {"command": "node", "args": ["index.js"]}}}, f)
+
+            env = os.environ.copy()
+            env["APPDATA"] = tmp
+            res = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", install_path, "-Client", "claude"],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=20,
+            )
+            self.assertEqual(res.returncode, 0, f"install.ps1 -Client claude failed: {res.stderr}")
+            with open(cfg_path, "rb") as f:
+                raw_bytes = f.read()
+            self.assertFalse(raw_bytes.startswith(b"\xef\xbb\xbf"), "claude_desktop_config.json must not have UTF-8 BOM")
+            parsed = json.loads(raw_bytes.decode("utf-8"))
+            self.assertIn("existing-server", parsed["mcpServers"])
+            self.assertIn("windows-desktop-mcp", parsed["mcpServers"])
 
     def test_install_ps1_copies_all_server_files(self):
         install_path = os.path.join(ROOT, "install.ps1")

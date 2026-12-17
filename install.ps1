@@ -67,7 +67,8 @@ if ($Client -eq "claude") {
         }
     }
     $cfgObj["mcpServers"] = $servers
-    $cfgObj | ConvertTo-Json -Depth 6 | Set-Content -Path $claudeCfg -Encoding UTF8
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($claudeCfg, ($cfgObj | ConvertTo-Json -Depth 6), $utf8NoBom)
     Write-Host "Registered windows-desktop-mcp in $claudeCfg. Restart Claude Desktop to load it."
     exit 0
 }
@@ -99,6 +100,7 @@ $mcpConfig = @{
         }
     }
 }
-$mcpConfig | ConvertTo-Json -Depth 5 | Set-Content -Path (Join-Path $dest "mcp_config.json") -Encoding UTF8
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+[System.IO.File]::WriteAllText((Join-Path $dest "mcp_config.json"), ($mcpConfig | ConvertTo-Json -Depth 5), $utf8NoBom)
 
 Write-Host "Done. Toggle 'windows-desktop' in Antigravity Customizations (or restart) to load the MCP server."

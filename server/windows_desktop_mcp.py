@@ -963,8 +963,10 @@ def _bitblt_grab(x: int, y: int, width: int, height: int) -> Image.Image | None:
 
 def _sample_patch(sx: int, sy: int, radius: int = 32) -> bytes | None:
     try:
-        x1 = max(0, sx - radius)
-        y1 = max(0, sy - radius)
+        vx = int(user32.GetSystemMetrics(76))  # SM_XVIRTUALSCREEN
+        vy = int(user32.GetSystemMetrics(77))  # SM_YVIRTUALSCREEN
+        x1 = max(vx, sx - radius)
+        y1 = max(vy, sy - radius)
         img = _bitblt_grab(x1, y1, (sx + radius) - x1, (sy + radius) - y1)
         if img is None:
             bbox = (x1, y1, sx + radius, sy + radius)
@@ -1153,15 +1155,17 @@ def _build_ocr_snapshot(
     filter_text: str = "",
     max_items: int = 90,
     active_window_only: bool = True,
+    mutate_state: bool = True,
 ) -> dict[str, Any]:
     """Local Windows.Media.Ocr perception fallback (UIA -> OCR -> Screenshot) with clickable [1..N] refs."""
     active = _get_active_window_info()
     sw = int(user32.GetSystemMetrics(0)) or 1920
     sh = int(user32.GetSystemMetrics(1)) or 1080
-    STATE.origin_x, STATE.origin_y = 0, 0
-    STATE.screen_w, STATE.screen_h = sw, sh
-    STATE.img_w = min(1280, sw)
-    STATE.img_h = int(round(sh * (STATE.img_w / max(1, sw))))
+    if mutate_state:
+        STATE.origin_x, STATE.origin_y = 0, 0
+        STATE.screen_w, STATE.screen_h = sw, sh
+        STATE.img_w = min(1280, sw)
+        STATE.img_h = int(round(sh * (STATE.img_w / max(1, sw))))
 
     ox, oy = 0, 0
     if region and len(region) == 4:
@@ -1218,9 +1222,12 @@ def _build_ocr_snapshot(
         compact_lines.append(f'[{idx}] OcrText "{txt}" ({icx},{icy})')
         idx += 1
 
-    STATE.refs = refs
-    snap_id = STATE.next_snapshot(active.get("hwnd", 0))
-    return {
+    if mutate_state:
+        STATE.refs = refs
+        snap_id = STATE.next_snapshot(active.get("hwnd", 0))
+    else:
+        snap_id = STATE.snapshot_id
+    out: dict[str, Any] = {
         "snapshot_id": snap_id,
         "perception": "ocr",
         "ocr_lang": ocr_res.get("lang", OCR.lang),
@@ -1229,6 +1236,9 @@ def _build_ocr_snapshot(
         "elements": compact_lines,
         "error": ocr_res.get("error", ""),
     }
+    if not mutate_state:
+        out["_refs"] = refs
+    return out
 
 
 def _expect_condition(
@@ -1552,11 +1562,12 @@ def _click_by_text(text: str, button: str = "left", clicks: int = 1, hwnd: int =
         return res
 
     # Automatic OCR fallback when UIA doesn't expose the target text (Electron/Canvas/Qt/Web/Games)
-    ocr_snap = _build_ocr_snapshot(filter_text=text, max_items=15, active_window_only=True)
-    if STATE.refs:
+    ocr_snap = _build_ocr_snapshot(filter_text=text, max_items=15, active_window_only=True, mutate_state=False)
+    ocr_refs: dict[int, dict[str, Any]] = ocr_snap.get("_refs") or {}
+    if ocr_refs:
         tl = text.lower()
-        chosen_ref = next(iter(STATE.refs.values()))
-        for entry in STATE.refs.values():
+        chosen_ref = next(iter(ocr_refs.values()))
+        for entry in ocr_refs.values():
             if str(entry.get("name", "")).lower() == tl:
                 chosen_ref = entry
                 break
@@ -1689,14 +1700,17 @@ def _do_annotate(
             screen_center = [int(c[0]), int(c[1])]
             if isinstance(r, list) and len(r) == 4:
                 screen_rect = [int(r[0]), int(r[1]), int(r[2]), int(r[3])]
+            else:
+                screen_rect = [screen_center[0] - 40, screen_center[1] - 18, screen_center[0] + 40, screen_center[1] + 18]
             resolved_via = "uia"
             resolved_name = str(chosen.get("name", text))
         else:
-            _build_ocr_snapshot(filter_text=text, max_items=15, active_window_only=True)
-            if STATE.refs:
+            ocr_snap = _build_ocr_snapshot(filter_text=text, max_items=15, active_window_only=True, mutate_state=False)
+            ocr_refs: dict[int, dict[str, Any]] = ocr_snap.get("_refs") or {}
+            if ocr_refs:
                 tl = text.lower()
-                chosen_ref = next(iter(STATE.refs.values()))
-                for entry in STATE.refs.values():
+                chosen_ref = next(iter(ocr_refs.values()))
+                for entry in ocr_refs.values():
                     if str(entry.get("name", "")).lower() == tl:
                         chosen_ref = entry
                         break
@@ -1705,6 +1719,8 @@ def _do_annotate(
                 rs = chosen_ref.get("rect_screen")
                 if isinstance(rs, list) and len(rs) == 4:
                     screen_rect = [int(rs[0]), int(rs[1]), int(rs[2]), int(rs[3])]
+                else:
+                    screen_rect = [int(cx) - 40, int(cy) - 18, int(cx) + 40, int(cy) + 18]
                 resolved_via = "ocr"
                 resolved_name = str(chosen_ref.get("name", text))
             else:
@@ -2624,6 +2640,12 @@ def _write_message(msg: dict[str, Any]) -> None:
 
 
 def main() -> None:
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     for raw_line in sys.stdin:
         line = raw_line.strip()
         if not line:
