@@ -1,51 +1,96 @@
 # windows-desktop-mcp
 
-A local Windows desktop control plugin and stdio MCP server for Google Antigravity (and any MCP-compatible client).
+[![CI](https://github.com/Abylaiski/windows-desktop-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/Abylaiski/windows-desktop-mcp/actions/workflows/ci.yml)
+[![Windows](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6)](https://github.com/Abylaiski/windows-desktop-mcp)
+[![Python](https://img.shields.io/badge/python-3.10%2B-3776AB)](https://www.python.org/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-Built for live GUI automation on Windows 10/11 without Playwright, Selenium, or heavy third-party automation frameworks. The server talks directly to Win32 (`ctypes`), Windows UI Automation (`.NET UIAutomationClient`), and GDI/Pillow.
+Local Windows 10/11 desktop control MCP server and Antigravity plugin. Built directly on Win32 (`ctypes`), `.NET UIAutomationClient`, `Windows.Media.Ocr`, and GDI `BitBlt` with `Pillow` as the only external Python package.
+
+Works with **Google Antigravity**, **Claude Desktop**, **Cursor**, and any stdio MCP client.
 
 ## Why this exists
 
-Most desktop automation MCP servers take a full-screen screenshot after every single click, send virtual-key events that break on non-Latin keyboard layouts, and guess coordinates from downscaled images. On a 1440p/4K display, that turns simple multi-step workflows into slow, error-prone loops.
+Most desktop automation MCP servers take a full-screen screenshot after every click, send virtual-key events that break on non-Latin keyboard layouts, and guess coordinates from downscaled images. On a 1440p or 4K monitor, that turns basic multi-step tasks into slow, fragile loops.
 
-`windows-desktop-mcp` fixes the main bottlenecks:
+`windows-desktop-mcp` replaces that loop with a native Windows stack:
 
-- **Text-first batching (`desktop_batch`)**: Executes multi-step sequences (`focus`, `click_ref`, `type_ref`, `click_text`, `key`, `scroll`, `wait_window`, `wait_idle`, `expect`) in one RPC call and returns a compact UIA element index (`[1..N]`) instead of offloading an image on every step. Uses a tiered perception cascade: UIA -> local `Windows.Media.Ocr` -> screenshot fallback.
-- **Document-first cached UIA (`uia_worker.ps1`) + local OCR (`ocr_worker.ps1`)**: Keeps persistent PowerShell workers running over stdin/stdout pipes. UIA uses `CacheRequest` (`TreeScope.Subtree`, `AutomationElementMode.None`) finishing warm queries in ~40-70 ms, indexing the `Document` subtree first in Chromium/Electron/WebView2. When a window exposes 0 UIA nodes (Canvas, RDP, custom UI), `Windows.Media.Ocr` extracts clickable `[1..N]` text refs locally with zero extra pip packages.
-- **Snapshot-bound refs, `expect` verification, and popup guard**: Every observation increments `snapshot_id` so `click_ref`/`type_ref` refuse stale refs. `desktop_batch` supports `op: "expect"` (explicit `confirmed` vs `unverified` vs `sent` statuses) and `halt_on_popup` (stops the batch if an unexpected dialog steals foreground focus mid-run).
-- **Physical takeover (`USER_CONTROL`), `Esc` kill-switch, and per-app policy**: Serializes desktop mutations behind a lock, aborts immediately (`aborted_by_user`) if the human grabs the mouse (>65 px drift) or presses `Esc`, and blocks input injection into protected processes (`CredentialUIBroker.exe`, `consent.exe`, password managers, plus `WINDOWS_DESKTOP_BLOCKED_PROCESSES` / `WINDOWS_DESKTOP_READONLY_PROCESSES` env overrides).
-- **Layout-independent input (`SendInput`)**: Uses hardware scan codes (`KEYEVENTF_SCANCODE` via `MapVirtualKeyW`) for hotkeys so `Ctrl+C`, `Ctrl+L`, `Ctrl+T`, etc. work the same on Cyrillic and Latin layouts, `KEYEVENTF_UNICODE` for text entry, and `GetAsyncKeyState` to guard against stuck modifiers.
-- **DPI-aware mouse & exact landing**: Both the Python server and the PowerShell UIA worker enable Per-Monitor DPI Awareness V2 (`SetProcessDpiAwarenessContext(-4)`). Cursor movement glides via `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK` and lands with exact `SetCursorPos` before clicking.
-- **Live visual indicator (`overlay.py`)**: A click-through `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE` Win32 window draws a red border around the monitor, a top-center status pill, and brief click pulse rings while the agent is active. Excluded from screen capture via `WDA_EXCLUDEFROMCAPTURE`.
+- **Tiered perception cascade (UIA -> local OCR -> screenshot)**: `desktop_batch` defaults to `return_mode="uia"`, running a single-call `CacheRequest` (`TreeScope.Subtree`, `AutomationElementMode.None`) in a persistent PowerShell worker (`uia_worker.ps1`) and indexing the `Document` subtree first in Chromium/Electron/WebView2. If a window exposes fewer than 5 content nodes below the titlebar (Canvas, RDP, custom UI), it automatically cascades to local `Windows.Media.Ocr` (`ocr_worker.ps1`) and only falls back to a screenshot when OCR also returns nothing.
+- **On-screen visual annotations (`desktop_annotate`)**: Draw click-through highlight boxes, circles, and floating callout captions directly on the user's live screen by element `ref`, visible `text` (auto-resolved via UIA -> OCR), or coordinates. Useful for guiding a user ("where is the proxy toggle?") without clicking anything.
+- **Snapshot-bound refs, `expect` verification, and popup guard**: Every observation increments `snapshot_id`, so `click_ref` and `type_ref` reject stale refs. `desktop_batch` supports `op: "expect"` (`confirmed` vs `unverified`) and `halt_on_popup` (stops immediately if an unexpected dialog steals foreground focus mid-batch).
+- **Instant `Esc` / mouse takeover (`USER_CONTROL`) and per-app policy**: Serializes mutations behind a lock, aborts immediately (`aborted_by_user`) if the human presses `Esc` (checked during glide, typing, dragging, scrolling, and waits) or moves the mouse >65 px, and blocks input into protected processes (`CredentialUIBroker.exe`, `consent.exe`, password managers, plus `WINDOWS_DESKTOP_BLOCKED_PROCESSES` / `WINDOWS_DESKTOP_READONLY_PROCESSES` env overrides).
+- **Layout-independent input & DPI-aware clicks**: Hardware scan codes (`KEYEVENTF_SCANCODE` via `MapVirtualKeyW`) keep hotkeys (`Ctrl+C`, `Ctrl+L`, `Ctrl+T`) working identically on Cyrillic and Latin layouts. Text uses `KEYEVENTF_UNICODE`. Both Python and PowerShell enable Per-Monitor DPI Awareness V2 (`SetProcessDpiAwarenessContext(-4)`), gliding via `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK` and landing with exact `SetCursorPos`.
+- **Click-through live overlay (`overlay.py`)**: A `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE` Win32 window draws the red control border, status pill, click pulse rings, and guidance annotations while staying excluded from screen capture (`WDA_EXCLUDEFROMCAPTURE`).
+
+## Architecture
+
+```text
+MCP Client (Antigravity / Claude Desktop / Cursor)
+   |  JSON-RPC 2.0 over stdio (stdlib only)
+   v
+server/windows_desktop_mcp.py
+   |-- Perception Cascade
+   |     1. server/uia_worker.ps1  (persistent .NET CacheRequest, Document-first)
+   |     2. server/ocr_worker.ps1  (persistent WinRT Windows.Media.Ocr, 0 pip deps)
+   |     3. GDI BitBlt + Pillow    (64x64 click-diff patches & Set-of-Mark JPEG)
+   |-- Input & Safety
+   |     Win32 SendInput (scan codes + Unicode) | Esc & mouse takeover | AppPolicy
+   '-- Visual Layer
+         server/overlay.py         (click-through border, pulses, desktop_annotate)
+```
+
+## Benchmarks
+
+Measured locally via `python benchmarks/bench.py` on Windows 11 (`10.0.26300`), Python `3.12.10`, `2560x1440` primary display:
+
+| Operation | Median (ms) | Best (ms) | Notes |
+|---|---:|---:|---|
+| Window enumeration (`EnumWindows`) | 0.4 | 0.4 | Visible top-level windows + process names |
+| Click-patch capture (`BitBlt` 64x64) | 5.5 | 4.6 | Click-change verification (5x faster than `ImageGrab`) |
+| Warm local OCR (`Windows.Media.Ocr`) | 10.2 | 9.7 | 1280x400 PNG, zero external OCR packages |
+| Warm UIA `CacheRequest` query | 27.3 | 26.2 | Persistent PowerShell worker (`uia_worker.ps1`) |
+| Full-screen JPEG (`1280px` resize + encode) | 61.2 | 59.8 | Downscaled from 2560x1440 |
+
+Run `python benchmarks/bench.py` on your own machine to reproduce.
 
 ## Requirements
 
 - Windows 10 (2004+) or Windows 11
 - Python 3.10+
-- `Pillow` (`pip install Pillow`) - the only external Python dependency; JSON-RPC 2.0 MCP stdio is implemented directly in stdlib
+- `Pillow` (`pip install Pillow`) - the only external Python dependency
 
-## Installation (Antigravity)
+## Quickstart
 
 ```powershell
 git clone https://github.com/Abylaiski/windows-desktop-mcp.git
 cd windows-desktop-mcp
+```
+
+### Antigravity plugin
+
+```powershell
 .\install.ps1
 ```
 
-`install.ps1` installs `Pillow` if missing, copies the plugin bundle into `%USERPROFILE%\.gemini\config\plugins\windows-desktop\`, and writes `mcp_config.json` with your local path.
+Installs `Pillow` if missing, copies the full plugin bundle (including `uia_worker.ps1`, `ocr_worker.ps1`, `overlay.py`, subagent, skill, and rules) into `%USERPROFILE%\.gemini\config\plugins\windows-desktop\`, and writes `mcp_config.json`. Toggle `windows-desktop` in Antigravity Customizations to load it.
 
-After running the script, enable or toggle `windows-desktop` in Antigravity's Customizations view. The plugin ships:
-- `server/windows_desktop_mcp.py` - stdio MCP server (18 tools)
-- `server/uia_worker.ps1` - persistent UIA `CacheRequest` worker
-- `server/ocr_worker.ps1` - persistent `Windows.Media.Ocr` fallback worker
-- `server/overlay.py` - click-through Win32 border & click-pulse overlay
-- `agents/desktop.md` - dedicated `desktop` subagent (intended to run on `flash` for fast GUI loops)
-- `skills/windows-desktop/SKILL.md` + `references/windows_internals.md` - operating guide and Windows 11 shortcuts/URIs
-- `rules/AGENTS.md` - always-on safety and visual-first rules
+### Claude Desktop
 
-### Standalone MCP usage (Claude Desktop, Cursor, etc.)
+```powershell
+.\install.ps1 -Client claude
+```
 
-Point your MCP client's stdio config to `server/windows_desktop_mcp.py`:
+Registers `windows-desktop-mcp` in `%APPDATA%\Claude\claude_desktop_config.json` (preserving any existing servers). Restart Claude Desktop afterward.
+
+### Cursor, VS Code, or other MCP clients
+
+Print a ready-to-paste config block with your exact local path:
+
+```powershell
+.\install.ps1 -Client print
+```
+
+Or add manually:
 
 ```json
 {
@@ -62,27 +107,34 @@ Point your MCP client's stdio config to `server/windows_desktop_mcp.py`:
 }
 ```
 
-## Tools
+## Tools (19)
 
 | Tool | Purpose |
 |---|---|
-| `desktop_batch` | Run a sequence of actions (`focus`, `launch`, `click_ref`, `type_ref`, `click_text`, `click`, `move`, `drag`, `scroll`, `type`, `key`, `wait`, `wait_window`, `wait_idle`, `expect`, `clipboard_set`) with `snapshot_id` guard, `halt_on_popup`, and `USER_CONTROL` abort. Defaults to `return_mode="uia"` (auto-cascades UIA -> OCR -> screenshot). |
+| `desktop_batch` | Multi-step execution (`focus`, `launch`, `click_ref`, `type_ref`, `click_text`, `click`, `move`, `drag`, `scroll`, `type`, `key`, `wait`, `wait_window`, `wait_idle`, `expect`, `annotate`, `clipboard_set`) with `snapshot_id`, `halt_on_popup`, and `USER_CONTROL` abort. Defaults to `return_mode="uia"` (auto-cascades UIA -> OCR -> screenshot). |
+| `desktop_annotate` | Draw click-through highlight boxes, circles, and floating captions directly on screen by `ref`, `text` (UIA -> OCR), `rect`, or `(x, y)`, or `action="clear"`. |
 | `desktop_ocr` | Run local `Windows.Media.Ocr` on the active window or region and return clickable `[1..N]` text refs + `snapshot_id`. |
-| `desktop_observe` | Capture a Set-of-Mark screenshot with `[1..N]` UIA tags and return the matching element index. |
-| `desktop_extract_text` | Read visible text from the active window via UIA (~40 ms). |
+| `desktop_observe` | Capture a Set-of-Mark screenshot with `[1..N]` UIA/OCR tags and return the element index. |
+| `desktop_extract_text` | Read visible text from the active window via UIA. |
 | `desktop_ui_tree` | Query UIA nodes with optional substring filter and depth/node limits. |
 | `desktop_overlay` | Show/hide the red screen-edge overlay and update its status label. |
 | `desktop_screenshot` | Raw or gridded (`50px`/`100px`) JPEG screenshot. |
-| `desktop_click` / `desktop_move` / `desktop_drag` / `desktop_scroll` | Low-level mouse primitives (notched `±120` wheel events for WebView2/Electron compatibility). |
+| `desktop_click` / `desktop_move` / `desktop_drag` / `desktop_scroll` | Low-level mouse primitives (notched `+-120` wheel events for WebView2/Electron compatibility). |
 | `desktop_type` / `desktop_key` | Unicode typing and scan-code hotkey combinations. |
 | `desktop_list_windows` / `desktop_focus_window` / `desktop_launch_app` | Window enumeration, foreground switching, and Shell launch. |
-| `desktop_clipboard` / `desktop_wait` | UTF-16 clipboard get/set and timed wait. |
+| `desktop_clipboard` / `desktop_wait` | UTF-16 clipboard get/set (with lock retry) and timed wait. |
+
+## Testing
+
+```powershell
+python -m unittest discover -s tests -v
+```
 
 ## Known Windows constraints
 
 - **UIPI (User Interface Privilege Isolation)**: A non-elevated MCP server cannot inject input into elevated (Administrator) windows, UAC prompts, or `CredentialUIBroker.exe` (Windows Security / Windows Hello). Windows drops those `SendInput` events silently.
-- **Canvas / DirectX apps**: Games and custom-rendered canvases do not expose UIA elements; `desktop_batch` falls back to screenshot mode in those windows.
-- **Overlay auto-hide**: If a client crashes or forgets to pass `keep_overlay: false`, `overlay.py` closes itself automatically after 25 seconds of inactivity or when stdin closes.
+- **Canvas / DirectX apps**: Games and custom-rendered canvases do not expose UIA elements; `desktop_batch` cascades to local OCR and then screenshot mode in those windows.
+- **Overlay auto-hide**: If a client crashes or forgets `keep_overlay: false`, `overlay.py` exits automatically after 25 seconds of inactivity or when stdin closes.
 
 ## License
 

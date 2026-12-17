@@ -1,10 +1,37 @@
-# Installs the windows-desktop plugin into Antigravity's global plugin directory.
-# Usage: .\install.ps1
+# Installs the windows-desktop plugin into Antigravity's global plugin directory,
+# or prints / writes standalone MCP config for Claude Desktop or Cursor.
+# Usage:
+#   .\install.ps1                   (default: installs Antigravity plugin)
+#   .\install.ps1 -Client print     (prints standalone MCP JSON snippet)
+#   .\install.ps1 -Client claude    (writes/merges into Claude Desktop config)
+
+param(
+    [ValidateSet("antigravity", "claude", "print")]
+    [string]$Client = "antigravity"
+)
 
 $ErrorActionPreference = "Stop"
 
 $repoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $dest = Join-Path $env:USERPROFILE ".gemini\config\plugins\windows-desktop"
+
+if ($Client -eq "print") {
+    $serverPath = Join-Path $repoRoot "server\windows_desktop_mcp.py"
+    $snippet = @{
+        mcpServers = @{
+            "windows-desktop-mcp" = @{
+                command = "python"
+                args = @("-u", $serverPath)
+                env = @{
+                    PYTHONIOENCODING = "utf-8"
+                    PYTHONUNBUFFERED = "1"
+                }
+            }
+        }
+    }
+    $snippet | ConvertTo-Json -Depth 5
+    exit 0
+}
 
 Write-Host "Checking Python and Pillow..."
 python --version | Out-Null
@@ -14,6 +41,37 @@ if ($LASTEXITCODE -ne 0) {
     python -m pip install --user -r (Join-Path $repoRoot "requirements.txt")
 }
 
+if ($Client -eq "claude") {
+    $claudeDir = Join-Path $env:APPDATA "Claude"
+    $claudeCfg = Join-Path $claudeDir "claude_desktop_config.json"
+    New-Item -ItemType Directory -Path $claudeDir -Force | Out-Null
+    $serverPath = Join-Path $repoRoot "server\windows_desktop_mcp.py"
+    $cfgObj = @{}
+    if (Test-Path $claudeCfg) {
+        $raw = Get-Content -Path $claudeCfg -Raw -Encoding UTF8
+        if ($raw.Trim()) {
+            $parsed = $raw | ConvertFrom-Json
+            foreach ($p in $parsed.PSObject.Properties) { $cfgObj[$p.Name] = $p.Value }
+        }
+    }
+    $servers = @{}
+    if ($cfgObj.ContainsKey("mcpServers") -and $null -ne $cfgObj["mcpServers"]) {
+        foreach ($p in $cfgObj["mcpServers"].PSObject.Properties) { $servers[$p.Name] = $p.Value }
+    }
+    $servers["windows-desktop-mcp"] = @{
+        command = "python"
+        args = @("-u", $serverPath)
+        env = @{
+            PYTHONIOENCODING = "utf-8"
+            PYTHONUNBUFFERED = "1"
+        }
+    }
+    $cfgObj["mcpServers"] = $servers
+    $cfgObj | ConvertTo-Json -Depth 6 | Set-Content -Path $claudeCfg -Encoding UTF8
+    Write-Host "Registered windows-desktop-mcp in $claudeCfg. Restart Claude Desktop to load it."
+    exit 0
+}
+
 Write-Host "Installing plugin to $dest ..."
 New-Item -ItemType Directory -Path "$dest\server", "$dest\agents", "$dest\rules", "$dest\skills\windows-desktop\references" -Force | Out-Null
 
@@ -21,6 +79,7 @@ Copy-Item (Join-Path $repoRoot "plugin.json") "$dest\" -Force
 Copy-Item (Join-Path $repoRoot "README.md") "$dest\" -Force
 Copy-Item (Join-Path $repoRoot "server\windows_desktop_mcp.py") "$dest\server\" -Force
 Copy-Item (Join-Path $repoRoot "server\uia_worker.ps1") "$dest\server\" -Force
+Copy-Item (Join-Path $repoRoot "server\ocr_worker.ps1") "$dest\server\" -Force
 Copy-Item (Join-Path $repoRoot "server\overlay.py") "$dest\server\" -Force
 Copy-Item (Join-Path $repoRoot "agents\desktop.md") "$dest\agents\" -Force
 Copy-Item (Join-Path $repoRoot "rules\AGENTS.md") "$dest\rules\" -Force

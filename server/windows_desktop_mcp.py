@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """
-Windows Desktop Control MCP Server v3.0 (stdio, JSON-RPC 2.0)
-100% /browser-grade Windows Desktop Automation:
-  - Live red border overlay + live status pill + click pulse rings (overlay.py)
-  - Persistent background PowerShell UIA worker (~40ms per query, zero cold-start)
-  - desktop_observe: Set-of-Mark (SoM) numbered screenshot + compact element table [1..N]
-  - desktop_batch: multi-step execution with click_ref, type_ref, click_text, hotkeys, scroll, wait
-  - desktop_extract_text: instant window text extraction (like innerText in /browser)
-  - Smooth cursor glide, notched WebView2/Electron scroll, DPI-aware coords, Unicode typing
+Windows Desktop Control MCP Server v5.1.0 (stdio, JSON-RPC 2.0)
+Local Windows 10/11 desktop control with zero heavy automation frameworks:
+  - Tiered perception cascade: UIA CacheRequest -> Windows.Media.Ocr -> Set-of-Mark screenshot
+  - Fast Win32 GDI BitBlt patch capture (~5ms) for click-change verification
+  - Live click-through border overlay, click pulses, and on-screen visual annotations (desktop_annotate)
+  - Text-first desktop_batch with snapshot_id guard, expect verification, and popup halt
+  - Instant Esc / physical mouse takeover kill-switch (USER_CONTROL) and per-app policy
+  - Layout-independent hardware scan-code SendInput and Per-Monitor DPI Awareness V2
 """
 
 from __future__ import annotations
@@ -111,7 +111,10 @@ POLICY = AppPolicy()
 DESKTOP_LOCK = threading.Lock()
 
 user32 = ctypes.windll.user32
+gdi32 = ctypes.windll.gdi32
 kernel32 = ctypes.windll.kernel32
+SRCCOPY = 0x00CC0020
+DIB_RGB_COLORS = 0
 ULONG_PTR = ctypes.c_uint64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_uint32
 
 INPUT_MOUSE = 0
@@ -200,6 +203,22 @@ class RECT(ctypes.Structure):
         ("top", wintypes.LONG),
         ("right", wintypes.LONG),
         ("bottom", wintypes.LONG),
+    ]
+
+
+class BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [
+        ("biSize", wintypes.DWORD),
+        ("biWidth", wintypes.LONG),
+        ("biHeight", wintypes.LONG),
+        ("biPlanes", wintypes.WORD),
+        ("biBitCount", wintypes.WORD),
+        ("biCompression", wintypes.DWORD),
+        ("biSizeImage", wintypes.DWORD),
+        ("biXPelsPerMeter", wintypes.LONG),
+        ("biYPelsPerMeter", wintypes.LONG),
+        ("biClrUsed", wintypes.DWORD),
+        ("biClrImportant", wintypes.DWORD),
     ]
 
 
@@ -321,17 +340,21 @@ class OverlayController:
             self.hide()
             return False
 
-    def show(self, timeout_sec: float = 25.0, status: str = "") -> None:
+    def show(self, timeout_sec: float = 25.0, status: str = "", show_border: bool = True) -> None:
         if not os.path.exists(OVERLAY_SCRIPT):
             return
         if self._proc is not None and self._proc.poll() is None:
+            self._send("border on" if show_border else "border off")
             self._send(f"status {status}" if status else "ping")
             return
         try:
             creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             label = f"● AI: {status}" if status else "● AI DESKTOP CONTROL"
+            cmd = [sys.executable, "-u", OVERLAY_SCRIPT, "--border", "6", "--timeout", str(timeout_sec), "--label", label]
+            if not show_border:
+                cmd.append("--no-border")
             self._proc = subprocess.Popen(
-                [sys.executable, "-u", OVERLAY_SCRIPT, "--border", "6", "--timeout", str(timeout_sec), "--label", label],
+                cmd,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -342,6 +365,10 @@ class OverlayController:
         except Exception:
             self._proc = None
 
+    def set_border(self, visible: bool) -> None:
+        if self.is_active:
+            self._send("border on" if visible else "border off")
+
     def status(self, text: str) -> None:
         if self.is_active:
             self._send(f"status {text}")
@@ -349,6 +376,20 @@ class OverlayController:
     def pulse(self, sx: int, sy: int) -> None:
         if self.is_active:
             self._send(f"pulse {sx} {sy}")
+
+    def annotate_rect(self, x1: int, y1: int, x2: int, y2: int, ttl_sec: float = 6.0, color: str = "amber", label: str = "") -> None:
+        if self.is_active:
+            clean_label = (label or "").replace("\r", " ").replace("\n", " ").strip()[:64]
+            self._send(f"annotate_rect {int(x1)} {int(y1)} {int(x2)} {int(y2)} {float(ttl_sec):.2f} {color} {clean_label}")
+
+    def annotate_circle(self, cx: int, cy: int, radius: int = 36, ttl_sec: float = 6.0, color: str = "amber", label: str = "") -> None:
+        if self.is_active:
+            clean_label = (label or "").replace("\r", " ").replace("\n", " ").strip()[:64]
+            self._send(f"annotate_circle {int(cx)} {int(cy)} {int(radius)} {float(ttl_sec):.2f} {color} {clean_label}")
+
+    def clear_annotations(self) -> None:
+        if self.is_active:
+            self._send("clear_annotations")
 
     def hide(self) -> None:
         if self._proc is None:
@@ -880,10 +921,55 @@ def _press_combo(combo: str) -> None:
     _send_inputs(ups)
 
 
+def _bitblt_grab(x: int, y: int, width: int, height: int) -> Image.Image | None:
+    """Fast Win32 GDI BitBlt capture (~5ms for small regions vs ~28ms for full-screen ImageGrab+crop)."""
+    cw = max(1, int(width))
+    ch = max(1, int(height))
+    hdc_screen = user32.GetDC(0)
+    if not hdc_screen:
+        return None
+    hdc_mem = gdi32.CreateCompatibleDC(hdc_screen)
+    if not hdc_mem:
+        user32.ReleaseDC(0, hdc_screen)
+        return None
+    hbmp = gdi32.CreateCompatibleBitmap(hdc_screen, cw, ch)
+    if not hbmp:
+        gdi32.DeleteDC(hdc_mem)
+        user32.ReleaseDC(0, hdc_screen)
+        return None
+    old = gdi32.SelectObject(hdc_mem, hbmp)
+    try:
+        if not gdi32.BitBlt(hdc_mem, 0, 0, cw, ch, hdc_screen, int(x), int(y), SRCCOPY):
+            return None
+        bmi = BITMAPINFOHEADER()
+        bmi.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+        bmi.biWidth = cw
+        bmi.biHeight = -ch
+        bmi.biPlanes = 1
+        bmi.biBitCount = 32
+        buf = ctypes.create_string_buffer(cw * ch * 4)
+        rows = gdi32.GetDIBits(hdc_mem, hbmp, 0, ch, buf, ctypes.byref(bmi), DIB_RGB_COLORS)
+        if rows != ch:
+            return None
+        return Image.frombuffer("RGB", (cw, ch), buf, "raw", "BGRX", 0, 1).copy()
+    except Exception:
+        return None
+    finally:
+        gdi32.SelectObject(hdc_mem, old)
+        gdi32.DeleteObject(hbmp)
+        gdi32.DeleteDC(hdc_mem)
+        user32.ReleaseDC(0, hdc_screen)
+
+
 def _sample_patch(sx: int, sy: int, radius: int = 32) -> bytes | None:
     try:
-        bbox = (max(0, sx - radius), max(0, sy - radius), sx + radius, sy + radius)
-        return ImageGrab.grab(bbox=bbox, all_screens=True).convert("L").tobytes()
+        x1 = max(0, sx - radius)
+        y1 = max(0, sy - radius)
+        img = _bitblt_grab(x1, y1, (sx + radius) - x1, (sy + radius) - y1)
+        if img is None:
+            bbox = (x1, y1, sx + radius, sy + radius)
+            img = ImageGrab.grab(bbox=bbox, all_screens=True)
+        return img.convert("L").tobytes()
     except Exception:
         return None
 
@@ -939,6 +1025,7 @@ def _do_scroll(
     direction = 1 if clicks >= 0 else -1
     notches = min(40, abs(int(clicks)))
     for _ in range(notches):
+        _check_user_takeover(None, check_mouse=False)
         _send_inputs([_mouse_event(flag, direction * WHEEL_DELTA)])
         time.sleep(0.015)
     return {"op": "scroll", "clicks": clicks, "notches_sent": notches, "horizontal": horizontal}
@@ -947,6 +1034,7 @@ def _do_scroll(
 def _do_type(text: str, clear_first: bool = False, press_enter: bool = False, interval_ms: int = 18) -> dict[str, Any]:
     preview = text[:24] + ("..." if len(text) > 24 else "")
     OVERLAY.status(f"Typing '{preview}'")
+    _check_user_takeover(None, check_mouse=False)
     if clear_first:
         _press_combo("ctrl+a")
         time.sleep(0.04)
@@ -954,10 +1042,12 @@ def _do_type(text: str, clear_first: bool = False, press_enter: bool = False, in
         time.sleep(0.04)
     interval = max(0, int(interval_ms)) / 1000.0
     for ch in text:
+        _check_user_takeover(None, check_mouse=False)
         _send_inputs(_key_unicode_events(ch))
         if interval > 0:
             time.sleep(interval)
     if press_enter:
+        _check_user_takeover(None, check_mouse=False)
         time.sleep(0.06)
         _press_combo("enter")
     return {"op": "type", "length": len(text), "press_enter": press_enter}
@@ -972,6 +1062,7 @@ def _wait_idle(timeout_ms: int = 4000, poll_ms: int = 140) -> dict[str, Any]:
     prev_bytes: bytes | None = None
     stable_count = 0
     while time.monotonic() < deadline:
+        _check_user_takeover(None, check_mouse=False)
         try:
             thumb = ImageGrab.grab(all_screens=False).convert("L").resize((240, 135), Image.Resampling.BILINEAR)
             cur_bytes = thumb.tobytes()
@@ -1031,6 +1122,7 @@ def _build_uia_snapshot(hwnd: int = 0, max_elements: int = 90, filter_text: str 
             "name": node.get("name", ""),
             "value": node.get("value", ""),
             "center_screen": [cx, cy],
+            "rect_screen": [int(r[0]), int(r[1]), int(r[2]), int(r[3])],
             "center_image": [icx, icy],
             "rect_image": [ir1, ir2, ir3, ir4],
         }
@@ -1119,6 +1211,7 @@ def _build_ocr_snapshot(
             "name": txt,
             "value": "",
             "center_screen": [cx, cy],
+            "rect_screen": [int(r[0]), int(r[1]), int(r[2]), int(r[3])],
             "center_image": [icx, icy],
             "rect_image": [ir1, ir2, ir3, ir4],
         }
@@ -1191,6 +1284,7 @@ def _wait_for_window(title_contains: str, timeout_ms: int = 10000, poll_ms: int 
     deadline = time.monotonic() + max(0.5, min(30.0, timeout_ms / 1000.0))
     poll_s = max(0.1, min(1.0, poll_ms / 1000.0))
     while time.monotonic() < deadline:
+        _check_user_takeover(None, check_mouse=False)
         for win in _list_windows(include_untitled=False):
             if needle in win["title"].lower() or needle in win["process"].lower():
                 time.sleep(0.4)  # brief settle time for UI paint
@@ -1230,11 +1324,14 @@ def _do_drag(
     steps = max(10, int(duration / 0.015))
     _glide_cursor(x1, y1, duration_ms=40)
     _send_inputs([_mouse_event(down_flag)])
-    for i in range(1, steps + 1):
-        t = i / float(steps)
-        user32.SetCursorPos(int(round(x1 + (x2 - x1) * t)), int(round(y1 + (y2 - y1) * t)))
-        time.sleep(duration / steps)
-    _send_inputs([_mouse_event(up_flag)])
+    try:
+        for i in range(1, steps + 1):
+            _check_user_takeover(None, check_mouse=False)
+            t = i / float(steps)
+            user32.SetCursorPos(int(round(x1 + (x2 - x1) * t)), int(round(y1 + (y2 - y1) * t)))
+            time.sleep(duration / steps)
+    finally:
+        _send_inputs([_mouse_event(up_flag)])
     return {"op": "drag", "from": [x1, y1], "to": [x2, y2]}
 
 
@@ -1396,6 +1493,7 @@ def _observe_desktop(
             "name": node.get("name", ""),
             "value": node.get("value", ""),
             "center_screen": [cx, cy],
+            "rect_screen": [int(r[0]), int(r[1]), int(r[2]), int(r[3])],
             "center_image": [icx, icy],
             "rect_image": [ir1, ir2, ir3, ir4],
         }
@@ -1471,8 +1569,17 @@ def _click_by_text(text: str, button: str = "left", clicks: int = 1, hwnd: int =
     raise ValueError(f"Element matching {text!r} not found via UIA or Windows OCR in active window")
 
 
+def _open_clipboard_with_retry(attempts: int = 5, delay_s: float = 0.025) -> bool:
+    for i in range(max(1, attempts)):
+        if user32.OpenClipboard(None):
+            return True
+        if i + 1 < attempts:
+            time.sleep(delay_s)
+    return False
+
+
 def _clipboard_get() -> str:
-    if not user32.OpenClipboard(None):
+    if not _open_clipboard_with_retry():
         raise RuntimeError("Could not open Windows clipboard")
     try:
         handle = user32.GetClipboardData(CF_UNICODETEXT)
@@ -1490,7 +1597,7 @@ def _clipboard_get() -> str:
 
 
 def _clipboard_set(text: str) -> None:
-    if not user32.OpenClipboard(None):
+    if not _open_clipboard_with_retry():
         raise RuntimeError("Could not open Windows clipboard")
     try:
         user32.EmptyClipboard()
@@ -1511,8 +1618,150 @@ def _clipboard_set(text: str) -> None:
         user32.CloseClipboard()
 
 
+def _do_annotate(
+    action: str = "highlight",
+    ref: int | None = None,
+    text: str = "",
+    rect: list[float] | None = None,
+    x: float | None = None,
+    y: float | None = None,
+    radius: int = 36,
+    label: str = "",
+    color: str = "amber",
+    ttl_sec: float = 6.0,
+    coord_space: str = "image",
+    show_border: bool = False,
+    hwnd: int = 0,
+) -> dict[str, Any]:
+    """Draw non-intrusive click-through highlights or circles directly on the live Windows screen."""
+    act = (action or "highlight").lower().strip()
+    if act == "clear":
+        OVERLAY.clear_annotations()
+        return {"op": "annotate", "action": "clear", "ok": True}
+
+    ttl = max(0.5, min(30.0, float(ttl_sec)))
+    col = (color or "amber").lower().strip()
+    if col not in ("amber", "red", "green", "blue", "cyan"):
+        col = "amber"
+
+    screen_rect: list[int] | None = None
+    screen_center: list[int] | None = None
+    resolved_via = "coords"
+    resolved_name = ""
+
+    if ref is not None:
+        ref_id = int(ref)
+        if ref_id not in STATE.refs:
+            raise ValueError(f"Unknown ref={ref_id}. Call desktop_observe, desktop_batch(uia), or desktop_ocr first.")
+        entry = STATE.refs[ref_id]
+        resolved_via = "ref"
+        resolved_name = str(entry.get("name", ""))
+        cx, cy = entry["center_screen"]
+        screen_center = [int(cx), int(cy)]
+        rs = entry.get("rect_screen")
+        if isinstance(rs, list) and len(rs) == 4:
+            screen_rect = [int(rs[0]), int(rs[1]), int(rs[2]), int(rs[3])]
+        else:
+            screen_rect = [int(cx) - 40, int(cy) - 18, int(cx) + 40, int(cy) + 18]
+    elif text:
+        uia_res = UIA.query(
+            {
+                "op": "tree",
+                "hwnd": int(hwnd),
+                "filter": str(text),
+                "max_nodes": 10,
+                "max_depth": 12,
+                "interactive_only": False,
+            }
+        )
+        nodes = uia_res.get("nodes") or []
+        if isinstance(nodes, dict):
+            nodes = [nodes]
+        if nodes:
+            chosen = nodes[0]
+            tl = text.lower()
+            for n in nodes:
+                if str(n.get("name", "")).lower() == tl:
+                    chosen = n
+                    break
+            c = chosen["center"]
+            r = chosen.get("rect")
+            screen_center = [int(c[0]), int(c[1])]
+            if isinstance(r, list) and len(r) == 4:
+                screen_rect = [int(r[0]), int(r[1]), int(r[2]), int(r[3])]
+            resolved_via = "uia"
+            resolved_name = str(chosen.get("name", text))
+        else:
+            _build_ocr_snapshot(filter_text=text, max_items=15, active_window_only=True)
+            if STATE.refs:
+                tl = text.lower()
+                chosen_ref = next(iter(STATE.refs.values()))
+                for entry in STATE.refs.values():
+                    if str(entry.get("name", "")).lower() == tl:
+                        chosen_ref = entry
+                        break
+                cx, cy = chosen_ref["center_screen"]
+                screen_center = [int(cx), int(cy)]
+                rs = chosen_ref.get("rect_screen")
+                if isinstance(rs, list) and len(rs) == 4:
+                    screen_rect = [int(rs[0]), int(rs[1]), int(rs[2]), int(rs[3])]
+                resolved_via = "ocr"
+                resolved_name = str(chosen_ref.get("name", text))
+            else:
+                raise ValueError(f"Annotation target {text!r} not found via UIA or Windows OCR")
+    elif rect and len(rect) == 4:
+        x1, y1 = STATE.to_screen_coords(float(rect[0]), float(rect[1]), coord_space)
+        x2, y2 = STATE.to_screen_coords(float(rect[2]), float(rect[3]), coord_space)
+        screen_rect = [min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2)]
+        screen_center = [(screen_rect[0] + screen_rect[2]) // 2, (screen_rect[1] + screen_rect[3]) // 2]
+    elif x is not None and y is not None:
+        sx, sy = STATE.to_screen_coords(float(x), float(y), coord_space)
+        screen_center = [sx, sy]
+        r_px = max(12, int(radius))
+        screen_rect = [sx - r_px, sy - r_px, sx + r_px, sy + r_px]
+    else:
+        raise ValueError("Provide one of: ref, text, rect=[x1,y1,x2,y2], or x & y")
+
+    caption = label if label else resolved_name
+    OVERLAY.show(timeout_sec=max(25.0, ttl + 5.0), show_border=show_border)
+    if act == "circle" and screen_center is not None:
+        rad = max(12, min(300, int(radius)))
+        OVERLAY.annotate_circle(screen_center[0], screen_center[1], rad, ttl_sec=ttl, color=col, label=caption)
+        return {
+            "op": "annotate",
+            "action": "circle",
+            "ok": True,
+            "source": resolved_via,
+            "center_screen": screen_center,
+            "radius": rad,
+            "color": col,
+            "label": caption,
+            "ttl_sec": ttl,
+        }
+    assert screen_rect is not None
+    OVERLAY.annotate_rect(
+        screen_rect[0] - 4,
+        screen_rect[1] - 4,
+        screen_rect[2] + 4,
+        screen_rect[3] + 4,
+        ttl_sec=ttl,
+        color=col,
+        label=caption,
+    )
+    return {
+        "op": "annotate",
+        "action": "highlight",
+        "ok": True,
+        "source": resolved_via,
+        "rect_screen": screen_rect,
+        "color": col,
+        "label": caption,
+        "ttl_sec": ttl,
+    }
+
+
 # ---------------------------------------------------------------------------
-# Tool Definitions (v3.0)
+# Tool Definitions (v5.1)
 # ---------------------------------------------------------------------------
 TOOLS: list[dict[str, Any]] = [
     {
@@ -1537,7 +1786,8 @@ TOOLS: list[dict[str, Any]] = [
         "description": (
             "PRIMARY ACTION TOOL (like /browser script): Execute a planned multi-step sequence in ONE call "
             "with a live red border, live status pill, click pulse rings, and ONE final observation/screenshot. "
-            "Ops: 'focus', 'launch', 'click_ref', 'type_ref', 'click_text', 'click', 'move', 'drag', 'scroll', 'type', 'key', 'wait', 'clipboard_set'."
+            "Ops: 'focus', 'launch', 'click_ref', 'type_ref', 'click_text', 'click', 'move', 'drag', 'scroll', "
+            "'type', 'key', 'wait', 'wait_window', 'wait_idle', 'expect', 'annotate', 'clipboard_set'."
         ),
         "inputSchema": {
             "type": "object",
@@ -1551,7 +1801,8 @@ TOOLS: list[dict[str, Any]] = [
                                 "type": "string",
                                 "enum": [
                                     "focus", "launch", "click_ref", "type_ref", "click_text",
-                                    "click", "move", "drag", "scroll", "type", "key", "wait", "wait_window", "wait_idle", "expect", "clipboard_set",
+                                    "click", "move", "drag", "scroll", "type", "key", "wait",
+                                    "wait_window", "wait_idle", "expect", "annotate", "clipboard_set",
                                 ],
                             },
                             "ref": {"type": "integer", "description": "Element ref ID from desktop_observe, desktop_batch(uia), or desktop_ocr."},
@@ -1656,6 +1907,31 @@ TOOLS: list[dict[str, Any]] = [
                 "timeout_sec": {"type": "number", "default": 25.0},
             },
             "required": ["active"],
+        },
+    },
+    {
+        "name": "desktop_annotate",
+        "description": (
+            "Draw click-through visual highlights, circles, and floating callout labels directly on the user's live Windows screen "
+            "(guidance mode without clicking). Target by element ref, visible text (auto-resolved via UIA -> OCR), rect, or (x, y)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["highlight", "circle", "clear"], "default": "highlight"},
+                "ref": {"type": "integer", "description": "Element ref ID from desktop_observe, desktop_batch(uia), or desktop_ocr."},
+                "text": {"type": "string", "description": "Visible label/text to locate via UIA -> OCR and highlight."},
+                "rect": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4},
+                "x": {"type": "number"},
+                "y": {"type": "number"},
+                "radius": {"type": "integer", "default": 36},
+                "label": {"type": "string", "default": "", "description": "Optional floating caption shown next to the highlight."},
+                "color": {"type": "string", "enum": ["amber", "red", "green", "blue", "cyan"], "default": "amber"},
+                "ttl_sec": {"type": "number", "default": 6.0},
+                "coord_space": {"type": "string", "enum": ["image", "normalized", "screen"], "default": "image"},
+                "show_border": {"type": "boolean", "default": False},
+                "hwnd": {"type": "integer", "default": 0},
+            },
         },
     },
     {
@@ -1860,6 +2136,24 @@ def _handle_tool_call_unlocked(name: str, args: dict[str, Any]) -> list[dict[str
         else:
             OVERLAY.hide()
         return [{"type": "text", "text": json.dumps({"ok": True, "overlay_active": OVERLAY.is_active})}]
+
+    if name == "desktop_annotate":
+        res = _do_annotate(
+            action=str(args.get("action", "highlight")),
+            ref=args.get("ref"),
+            text=str(args.get("text", "")),
+            rect=args.get("rect"),
+            x=args.get("x"),
+            y=args.get("y"),
+            radius=int(args.get("radius", 36)),
+            label=str(args.get("label", "")),
+            color=str(args.get("color", "amber")),
+            ttl_sec=float(args.get("ttl_sec", 6.0)),
+            coord_space=str(args.get("coord_space", "image")),
+            show_border=bool(args.get("show_border", False)),
+            hwnd=int(args.get("hwnd", 0)),
+        )
+        return [{"type": "text", "text": json.dumps(res, ensure_ascii=False)}]
 
     if name == "desktop_observe":
         meta, b64 = _observe_desktop(
@@ -2083,6 +2377,24 @@ def _handle_tool_call_unlocked(name: str, args: dict[str, Any]) -> list[dict[str
                         if bool(act.get("halt_on_fail", True)):
                             halted_reason = f"Expectation failed at step {idx}"
                             break
+                elif op == "annotate":
+                    results.append(
+                        _do_annotate(
+                            action=str(act.get("action", "highlight")),
+                            ref=act.get("ref"),
+                            text=str(act.get("text", "")),
+                            rect=act.get("rect"),
+                            x=act.get("x"),
+                            y=act.get("y"),
+                            radius=int(act.get("radius", 36)),
+                            label=str(act.get("label", "")),
+                            color=str(act.get("color", "amber")),
+                            ttl_sec=float(act.get("ttl_sec", 6.0)),
+                            coord_space=str(act.get("coord_space", "image")),
+                            show_border=True,
+                            hwnd=int(act.get("hwnd", 0)),
+                        )
+                    )
                 elif op == "clipboard_set":
                     text = str(act.get("text", ""))
                     _clipboard_set(text)
@@ -2213,6 +2525,7 @@ def _handle_tool_call_unlocked(name: str, args: dict[str, Any]) -> list[dict[str
         return _with_optional_screenshot({"ok": True, "action": "move", "screen_pos": [sx, sy]}, bool(args.get("screenshot_after", False)), 100)
 
     if name == "desktop_drag":
+        _enforce_input_policy()
         OVERLAY.show()
         res = _do_drag(
             float(args["start_x"]),
@@ -2226,6 +2539,7 @@ def _handle_tool_call_unlocked(name: str, args: dict[str, Any]) -> list[dict[str
         return _with_optional_screenshot(res, bool(args.get("screenshot_after", False)), 200)
 
     if name == "desktop_scroll":
+        _enforce_input_policy()
         OVERLAY.show()
         res = _do_scroll(
             int(args["clicks"]),
@@ -2337,7 +2651,7 @@ def main() -> None:
                         "result": {
                             "protocolVersion": proto,
                             "capabilities": {"tools": {"listChanged": False}},
-                            "serverInfo": {"name": "windows-desktop-mcp", "version": "5.0.0"},
+                            "serverInfo": {"name": "windows-desktop-mcp", "version": "5.1.0"},
                         },
                     }
                 )

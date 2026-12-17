@@ -1,17 +1,22 @@
 #!/usr/bin/env python3
 """
-Click-through always-on-top live overlay for Windows Desktop Control v3.0.
+Click-through always-on-top live overlay for Windows Desktop Control v5.1.
 Features:
-  - Crisp glowing red frame around the monitor edges (like /browser)
+  - Crisp glowing red frame around the monitor edges (toggleable via 'border on|off')
   - Live top-center status pill showing what the AI is currently doing
   - Animated red click-pulse ring at (x, y) whenever the AI clicks
+  - On-screen visual annotations (highlight boxes, circles, and floating callout labels)
   - Never steals focus (WS_EX_NOACTIVATE), clicks pass through (WS_EX_TRANSPARENT),
     excluded from screenshots (WDA_EXCLUDEFROMCAPTURE).
 IPC commands over stdin (newline-delimited):
-  ping               -> reset inactivity timer
-  status <text>      -> update top-center status pill text
-  pulse <x> <y>      -> draw brief click-pulse ring at physical screen (x, y)
-  quit               -> close overlay cleanly
+  ping                                                      -> reset inactivity timer
+  status <text>                                             -> update top-center status pill text
+  border <on|off>                                           -> show or hide red border & status pill
+  pulse <x> <y>                                             -> draw brief click-pulse ring at physical (x, y)
+  annotate_rect <x1> <y1> <x2> <y2> <ttl> <color> [label]   -> highlight a box with optional caption
+  annotate_circle <cx> <cy> <r> <ttl> <color> [label]       -> circle a point with optional caption
+  clear_annotations                                         -> remove all active annotations
+  quit                                                      -> close overlay cleanly
 """
 
 from __future__ import annotations
@@ -142,6 +147,8 @@ gdi32.GetStockObject.argtypes = (ctypes.c_int,)
 gdi32.GetStockObject.restype = wintypes.HGDIOBJ
 gdi32.Ellipse.argtypes = (wintypes.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int)
 gdi32.Ellipse.restype = wintypes.BOOL
+gdi32.Rectangle.argtypes = (wintypes.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int)
+gdi32.Rectangle.restype = wintypes.BOOL
 gdi32.DeleteObject.argtypes = (wintypes.HGDIOBJ,)
 gdi32.DeleteObject.restype = wintypes.BOOL
 gdi32.SetBkMode.argtypes = (wintypes.HDC, ctypes.c_int)
@@ -162,11 +169,21 @@ def _rgb(r: int, g: int, b: int) -> int:
     return r | (g << 8) | (b << 16)
 
 
+ANNOTATION_COLORS: dict[str, tuple[int, int]] = {
+    "amber": (_rgb(245, 158, 11), _rgb(180, 83, 9)),
+    "red": (_rgb(239, 68, 68), _rgb(185, 28, 28)),
+    "green": (_rgb(34, 197, 94), _rgb(21, 128, 61)),
+    "blue": (_rgb(59, 130, 246), _rgb(29, 78, 216)),
+    "cyan": (_rgb(6, 182, 212), _rgb(14, 116, 144)),
+}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--border", type=int, default=6)
     parser.add_argument("--timeout", type=float, default=25.0)
     parser.add_argument("--label", type=str, default="● AI DESKTOP CONTROL")
+    parser.add_argument("--no-border", action="store_true")
     args = parser.parse_args()
 
     w = int(user32.GetSystemMetrics(0)) or 1920
@@ -184,7 +201,9 @@ def main() -> None:
     state: dict[str, object] = {
         "last_ping": time.monotonic(),
         "label": args.label,
-        "pulses": [],  # list of (x, y, created_ts)
+        "show_border": not args.no_border,
+        "pulses": [],       # list of (x, y, created_ts)
+        "annotations": [],  # list of dicts: {kind, coords, color, label, expires_at}
     }
 
     def wnd_proc(hwnd: int, msg: int, wparam: int, lparam: int) -> int:
@@ -194,9 +213,12 @@ def main() -> None:
             try:
                 with lock:
                     label = str(state["label"])
+                    show_border = bool(state["show_border"])
                     now = time.monotonic()
                     pulses = [(px, py, ts) for (px, py, ts) in state["pulses"] if now - ts < 0.55]  # type: ignore[index]
                     state["pulses"] = pulses
+                    annotations = [a for a in state["annotations"] if float(a["expires_at"]) > now]  # type: ignore[index]
+                    state["annotations"] = annotations
 
                 bg_brush = gdi32.CreateSolidBrush(key_color)
                 outer_brush = gdi32.CreateSolidBrush(red_outer)
@@ -207,37 +229,81 @@ def main() -> None:
                     full = wintypes.RECT(0, 0, w, h)
                     user32.FillRect(hdc, ctypes.byref(full), bg_brush)
 
-                    # Outer red frame
-                    for r in (
-                        wintypes.RECT(0, 0, w, border),
-                        wintypes.RECT(0, h - border, w, h),
-                        wintypes.RECT(0, 0, border, h),
-                        wintypes.RECT(w - border, 0, w, h),
-                    ):
-                        user32.FillRect(hdc, ctypes.byref(r), outer_brush)
+                    if show_border:
+                        # Outer red frame
+                        for r in (
+                            wintypes.RECT(0, 0, w, border),
+                            wintypes.RECT(0, h - border, w, h),
+                            wintypes.RECT(0, 0, border, h),
+                            wintypes.RECT(w - border, 0, w, h),
+                        ):
+                            user32.FillRect(hdc, ctypes.byref(r), outer_brush)
 
-                    # Bright inner 2px accent
-                    inner_t = 2
-                    for r in (
-                        wintypes.RECT(border, border, w - border, border + inner_t),
-                        wintypes.RECT(border, h - border - inner_t, w - border, h - border),
-                        wintypes.RECT(border, border, border + inner_t, h - border),
-                        wintypes.RECT(w - border - inner_t, border, w - border, h - border),
-                    ):
-                        user32.FillRect(hdc, ctypes.byref(r), inner_brush)
+                        # Bright inner 2px accent
+                        inner_t = 2
+                        for r in (
+                            wintypes.RECT(border, border, w - border, border + inner_t),
+                            wintypes.RECT(border, h - border - inner_t, w - border, h - border),
+                            wintypes.RECT(border, border, border + inner_t, h - border),
+                            wintypes.RECT(w - border - inner_t, border, w - border, h - border),
+                        ):
+                            user32.FillRect(hdc, ctypes.byref(r), inner_brush)
 
-                    # Dynamic top-center status pill
-                    pill_w = max(220, min(520, len(label) * 9 + 40))
-                    pill_h = 26
-                    px = (w - pill_w) // 2
-                    pill = wintypes.RECT(px, border, px + pill_w, border + pill_h)
-                    user32.FillRect(hdc, ctypes.byref(pill), badge_brush)
+                        # Dynamic top-center status pill
+                        pill_w = max(220, min(520, len(label) * 9 + 40))
+                        pill_h = 26
+                        px = (w - pill_w) // 2
+                        pill = wintypes.RECT(px, border, px + pill_w, border + pill_h)
+                        user32.FillRect(hdc, ctypes.byref(pill), badge_brush)
 
-                    old_font = gdi32.SelectObject(hdc, font)
-                    gdi32.SetBkMode(hdc, TRANSPARENT_BK)
-                    gdi32.SetTextColor(hdc, white)
-                    user32.DrawTextW(hdc, label, -1, ctypes.byref(pill), DT_CENTER | DT_VCENTER | DT_SINGLELINE)
-                    gdi32.SelectObject(hdc, old_font)
+                        old_font = gdi32.SelectObject(hdc, font)
+                        gdi32.SetBkMode(hdc, TRANSPARENT_BK)
+                        gdi32.SetTextColor(hdc, white)
+                        user32.DrawTextW(hdc, label, -1, ctypes.byref(pill), DT_CENTER | DT_VCENTER | DT_SINGLELINE)
+                        gdi32.SelectObject(hdc, old_font)
+
+                    # On-screen visual annotations (highlight boxes / circles + callout labels)
+                    if annotations:
+                        null_brush = gdi32.GetStockObject(NULL_BRUSH)
+                        old_font = gdi32.SelectObject(hdc, font)
+                        gdi32.SetBkMode(hdc, TRANSPARENT_BK)
+                        gdi32.SetTextColor(hdc, white)
+                        for ann in annotations:
+                            stroke_col, fill_col = ANNOTATION_COLORS.get(str(ann["color"]), ANNOTATION_COLORS["amber"])
+                            pen = gdi32.CreatePen(PS_SOLID, 4, stroke_col)
+                            old_b = gdi32.SelectObject(hdc, null_brush)
+                            old_p = gdi32.SelectObject(hdc, pen)
+                            kind = ann["kind"]
+                            coords = ann["coords"]
+                            if kind == "rect":
+                                x1, y1, x2, y2 = coords
+                                gdi32.Rectangle(hdc, x1, y1, x2, y2)
+                                anchor_x, anchor_y = x1, y1
+                            else:
+                                cx, cy, rad = coords
+                                gdi32.Ellipse(hdc, cx - rad, cy - rad, cx + rad, cy + rad)
+                                anchor_x, anchor_y = cx - rad, cy - rad
+                            gdi32.SelectObject(hdc, old_p)
+                            gdi32.SelectObject(hdc, old_b)
+                            gdi32.DeleteObject(pen)
+
+                            cap = str(ann.get("label") or "").strip()
+                            if cap:
+                                cap_w = max(90, min(460, len(cap) * 9 + 24))
+                                cap_h = 26
+                                lx = max(border + 4, min(w - cap_w - border - 4, anchor_x))
+                                ly = anchor_y - cap_h - 6
+                                if ly < border + 4:
+                                    ly = (coords[3] if kind == "rect" else coords[1] + coords[2]) + 6
+                                ly = max(border + 4, min(h - cap_h - border - 4, ly))
+                                cap_rect = wintypes.RECT(lx, ly, lx + cap_w, ly + cap_h)
+                                cap_brush = gdi32.CreateSolidBrush(fill_col)
+                                try:
+                                    user32.FillRect(hdc, ctypes.byref(cap_rect), cap_brush)
+                                    user32.DrawTextW(hdc, cap, -1, ctypes.byref(cap_rect), DT_CENTER | DT_VCENTER | DT_SINGLELINE)
+                                finally:
+                                    gdi32.DeleteObject(cap_brush)
+                        gdi32.SelectObject(hdc, old_font)
 
                     # Click pulse rings
                     if pulses:
@@ -267,10 +333,13 @@ def main() -> None:
                 now = time.monotonic()
                 idle = now - float(state["last_ping"])  # type: ignore[arg-type]
                 has_pulses = bool(state["pulses"])
-            if args.timeout > 0 and idle > args.timeout:
+                anns = state["annotations"]  # type: ignore[assignment]
+                expired_anns = any(float(a["expires_at"]) <= now for a in anns)  # type: ignore[union-attr]
+                has_anns = bool(anns)
+            if args.timeout > 0 and idle > args.timeout and not has_anns:
                 user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
                 return 0
-            if has_pulses:
+            if has_pulses or expired_anns:
                 user32.InvalidateRect(hwnd, None, False)
             return 0
 
@@ -325,6 +394,59 @@ def main() -> None:
                         state["last_ping"] = time.monotonic()
                         state["label"] = f"● AI: {txt}" if txt else "● AI DESKTOP CONTROL"
                     user32.InvalidateRect(hwnd, None, False)
+                elif low.startswith("border "):
+                    mode = low.split(None, 1)[1].strip()
+                    with lock:
+                        state["last_ping"] = time.monotonic()
+                        state["show_border"] = mode in ("on", "1", "true", "show")
+                    user32.InvalidateRect(hwnd, None, False)
+                elif low == "clear_annotations":
+                    with lock:
+                        state["last_ping"] = time.monotonic()
+                        state["annotations"] = []
+                    user32.InvalidateRect(hwnd, None, False)
+                elif low.startswith("annotate_rect "):
+                    parts = line.split(None, 7)
+                    if len(parts) >= 7:
+                        try:
+                            x1, y1 = int(float(parts[1])), int(float(parts[2]))
+                            x2, y2 = int(float(parts[3])), int(float(parts[4]))
+                            ttl = max(0.5, min(30.0, float(parts[5])))
+                            col = parts[6].lower()
+                            cap = parts[7].strip()[:64] if len(parts) > 7 else ""
+                            with lock:
+                                state["last_ping"] = time.monotonic()
+                                state["annotations"].append({  # type: ignore[union-attr]
+                                    "kind": "rect",
+                                    "coords": (x1, y1, x2, y2),
+                                    "color": col,
+                                    "label": cap,
+                                    "expires_at": time.monotonic() + ttl,
+                                })
+                            user32.InvalidateRect(hwnd, None, False)
+                        except ValueError:
+                            pass
+                elif low.startswith("annotate_circle "):
+                    parts = line.split(None, 6)
+                    if len(parts) >= 6:
+                        try:
+                            cx, cy = int(float(parts[1])), int(float(parts[2]))
+                            rad = max(8, min(300, int(float(parts[3]))))
+                            ttl = max(0.5, min(30.0, float(parts[4])))
+                            col = parts[5].lower()
+                            cap = parts[6].strip()[:64] if len(parts) > 6 else ""
+                            with lock:
+                                state["last_ping"] = time.monotonic()
+                                state["annotations"].append({  # type: ignore[union-attr]
+                                    "kind": "circle",
+                                    "coords": (cx, cy, rad),
+                                    "color": col,
+                                    "label": cap,
+                                    "expires_at": time.monotonic() + ttl,
+                                })
+                            user32.InvalidateRect(hwnd, None, False)
+                        except ValueError:
+                            pass
                 elif low.startswith("pulse "):
                     parts = line.split()
                     if len(parts) >= 3:
