@@ -499,7 +499,22 @@ class OcrWorkerClient:
     def recognize(self, image_path: str, origin_x: int = 0, origin_y: int = 0, filter_text: str = "", max_items: int = 90) -> dict[str, Any]:
         with self._lock:
             if not self._ensure_started():
-                return {"ok": False, "count": 0, "lines": [], "error": "Windows.Media.Ocr worker unavailable"}
+                # Fallback: run OCR inside the already-running UIA worker (zero extra process!)
+                res = UIA.query({"op": "ocr", "image_path": image_path, "lang": "auto", "filter": str(filter_text or "")})
+                lines = res.get("lines") or []
+                if isinstance(lines, dict):
+                    lines = [lines]
+                shifted = []
+                for item in lines[: max(1, min(200, int(max_items)))]:
+                    r = item.get("rect")
+                    c = item.get("center")
+                    if isinstance(r, list) and len(r) == 4 and isinstance(c, list) and len(c) == 2:
+                        shifted.append({
+                            "text": item.get("text", ""),
+                            "rect": [int(r[0]) + origin_x, int(r[1]) + origin_y, int(r[2]) + origin_x, int(r[3]) + origin_y],
+                            "center": [int(c[0]) + origin_x, int(c[1]) + origin_y],
+                        })
+                return {"ok": bool(res.get("ok", False)), "lang": res.get("lang", ""), "count": len(shifted), "lines": shifted, "error": res.get("error", "")}
             assert self._proc is not None and self._proc.stdin is not None and self._proc.stdout is not None
             try:
                 payload = {
@@ -865,6 +880,14 @@ def _press_combo(combo: str) -> None:
     _send_inputs(ups)
 
 
+def _sample_patch(sx: int, sy: int, radius: int = 32) -> bytes | None:
+    try:
+        bbox = (max(0, sx - radius), max(0, sy - radius), sx + radius, sy + radius)
+        return ImageGrab.grab(bbox=bbox, all_screens=True).convert("L").tobytes()
+    except Exception:
+        return None
+
+
 def _do_click_screen(sx: int, sy: int, button: str = "left", clicks: int = 1, label: str = "") -> dict[str, Any]:
     btn = button.lower()
     clicks = max(1, min(3, int(clicks)))
@@ -878,12 +901,22 @@ def _do_click_screen(sx: int, sy: int, button: str = "left", clicks: int = 1, la
         OVERLAY.status(f"Click {label}")
     _glide_cursor(sx, sy, duration_ms=200)
     time.sleep(0.03)
+    before_hwnd = int(user32.GetForegroundWindow() or 0)
+    before_patch = _sample_patch(sx, sy)
     OVERLAY.pulse(sx, sy)
     for i in range(clicks):
         _send_inputs([_mouse_event(down_flag), _mouse_event(up_flag)])
         if i + 1 < clicks:
             time.sleep(0.06)
-    return {"op": "click", "screen_pos": [sx, sy], "button": btn, "clicks": clicks}
+    time.sleep(0.1)
+    after_hwnd = int(user32.GetForegroundWindow() or 0)
+    changed = after_hwnd != before_hwnd
+    if not changed and before_patch is not None:
+        after_patch = _sample_patch(sx, sy)
+        if after_patch is not None and len(after_patch) == len(before_patch):
+            diff = sum(abs(a - b) for a, b in zip(before_patch, after_patch)) / float(len(before_patch))
+            changed = diff > 2.2
+    return {"op": "click", "screen_pos": [sx, sy], "button": btn, "clicks": clicks, "changed": changed}
 
 
 def _do_click(x: float, y: float, button: str = "left", clicks: int = 1, coord_space: str = "image") -> dict[str, Any]:
@@ -1018,6 +1051,7 @@ def _build_uia_snapshot(hwnd: int = 0, max_elements: int = 90, filter_text: str 
         "cursor_image": [img_cx, img_cy],
         "overlay_active": OVERLAY.is_active,
         "elements_count": len(refs),
+        "content_count": int(uia_res.get("content_count", len(refs))),
         "elements": compact_lines,
     }
 
@@ -1053,9 +1087,15 @@ def _build_ocr_snapshot(
     else:
         img = ImageGrab.grab(all_screens=False)
 
-    ocr_img_path = os.path.join(STATE.temp_dir, "ocr_input.png")
+    ocr_img_path = os.path.join(STATE.temp_dir, f"ocr_{time.time_ns()}.png")
     img.convert("RGB").save(ocr_img_path, format="PNG")
-    ocr_res = OCR.recognize(ocr_img_path, origin_x=ox, origin_y=oy, filter_text=filter_text, max_items=max_items)
+    try:
+        ocr_res = OCR.recognize(ocr_img_path, origin_x=ox, origin_y=oy, filter_text=filter_text, max_items=max_items)
+    finally:
+        try:
+            os.remove(ocr_img_path)
+        except Exception:
+            pass
     raw_lines = ocr_res.get("lines") or []
     if isinstance(raw_lines, dict):
         raw_lines = [raw_lines]
@@ -1365,10 +1405,22 @@ def _observe_desktop(
         idx += 1
 
     STATE.refs = refs
+    content_count = int(uia_res.get("content_count", len(refs)))
+    perception = "uia"
+    if content_count < 5:
+        # UIA only saw window chrome/titlebar -> auto-cascade to Windows OCR for Set-of-Mark tags!
+        ocr_snap = _build_ocr_snapshot(filter_text=filter_text, max_items=max_elements)
+        if ocr_snap.get("elements_count", 0) > 0:
+            refs = STATE.refs
+            compact_lines = ocr_snap["elements"]
+            perception = "ocr"
+
     meta, b64 = _capture_screenshot(som_refs=refs if (annotate and refs) else None)
     snap_id = STATE.next_snapshot(meta.get("active_window", {}).get("hwnd", 0))
     meta["snapshot_id"] = snap_id
+    meta["perception"] = perception
     meta["elements_count"] = len(refs)
+    meta["content_count"] = content_count if perception == "uia" else len(refs)
     meta["elements"] = compact_lines
     meta["hint"] = "Use op='click_ref' or op='type_ref' with ref=N (and optional snapshot_id) in desktop_batch, or op='click_text'."
     return meta, b64
@@ -1388,19 +1440,35 @@ def _click_by_text(text: str, button: str = "left", clicks: int = 1, hwnd: int =
     nodes = uia_res.get("nodes") or []
     if isinstance(nodes, dict):
         nodes = [nodes]
-    if not nodes:
-        raise ValueError(f"UI element matching {text!r} not found in active window")
-    # Prefer exact-ish or interactive match
-    chosen = nodes[0]
-    tl = text.lower()
-    for n in nodes:
-        if str(n.get("name", "")).lower() == tl:
-            chosen = n
-            break
-    c = chosen["center"]
-    res = _do_click_screen(int(c[0]), int(c[1]), button, clicks, label=f"'{chosen.get('name', text)[:24]}'")
-    res["matched_element"] = {"type": chosen.get("type"), "name": chosen.get("name")}
-    return res
+    if nodes:
+        chosen = nodes[0]
+        tl = text.lower()
+        for n in nodes:
+            if str(n.get("name", "")).lower() == tl:
+                chosen = n
+                break
+        c = chosen["center"]
+        res = _do_click_screen(int(c[0]), int(c[1]), button, clicks, label=f"'{chosen.get('name', text)[:24]}'")
+        res["source"] = "uia"
+        res["matched_element"] = {"type": chosen.get("type"), "name": chosen.get("name")}
+        return res
+
+    # Automatic OCR fallback when UIA doesn't expose the target text (Electron/Canvas/Qt/Web/Games)
+    ocr_snap = _build_ocr_snapshot(filter_text=text, max_items=15, active_window_only=True)
+    if STATE.refs:
+        tl = text.lower()
+        chosen_ref = next(iter(STATE.refs.values()))
+        for entry in STATE.refs.values():
+            if str(entry.get("name", "")).lower() == tl:
+                chosen_ref = entry
+                break
+        cx, cy = chosen_ref["center_screen"]
+        res = _do_click_screen(int(cx), int(cy), button, clicks, label=f"OCR:'{chosen_ref.get('name', text)[:20]}'")
+        res["source"] = "ocr"
+        res["matched_element"] = {"type": "OcrText", "name": chosen_ref.get("name")}
+        return res
+
+    raise ValueError(f"Element matching {text!r} not found via UIA or Windows OCR in active window")
 
 
 def _clipboard_get() -> str:
@@ -2082,12 +2150,14 @@ def _handle_tool_call_unlocked(name: str, args: dict[str, Any]) -> list[dict[str
 
         if mode == "uia":
             snap = _build_uia_snapshot()
-            if snap["elements_count"] > 0:
+            # Only trust UIA alone when it found real content elements below the titlebar (>= 5)
+            if snap.get("content_count", 0) >= 5:
                 base_payload["uia"] = snap
                 return [{"type": "text", "text": json.dumps(base_payload, ensure_ascii=False)}]
-            # Tiered perception cascade: UIA (0 elements) -> local Windows OCR -> Screenshot
+            # Tiered perception cascade: UIA (titlebar-only/blind) -> local Windows OCR -> Screenshot
             ocr_snap = _build_ocr_snapshot()
-            if ocr_snap["elements_count"] > 0:
+            if ocr_snap.get("elements_count", 0) > 0:
+                base_payload["uia_content_count"] = snap.get("content_count", 0)
                 base_payload["ocr"] = ocr_snap
                 return [{"type": "text", "text": json.dumps(base_payload, ensure_ascii=False)}]
             mode = "screenshot"
@@ -2267,7 +2337,7 @@ def main() -> None:
                         "result": {
                             "protocolVersion": proto,
                             "capabilities": {"tools": {"listChanged": False}},
-                            "serverInfo": {"name": "windows-desktop-mcp", "version": "4.2.0"},
+                            "serverInfo": {"name": "windows-desktop-mcp", "version": "5.0.0"},
                         },
                     }
                 )

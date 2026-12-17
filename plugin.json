@@ -1,17 +1,17 @@
-{
-  "name": "windows-desktop",
-  "displayName": "Windows Desktop Control",
-  "version": "4.2.0",
-  "description": "Local Windows desktop control plugin for Antigravity: Win32 SendInput with hardware scan codes, cached UI Automation (document-first), Set-of-Mark tagging, batched actions, and a click-through border overlay.",
-  "author": {
-    "name": "Abylai B.",
-    "url": "https://github.com/Abylaiski"
-  },
-  "homepage": "https://github.com/Abylaiski/windows-desktop-mcp",
-  "repository": "https://github.com/Abylaiski/windows-desktop-mcp",
-  "suggestedPrompts": [
-    "Inspect the active window UI tree and list its controls",
-    "Open an app from the Start menu and walk through a workflow",
-    "Audit settings in an open desktop app or browser window"
-  ]
+﻿{
+    "name":  "windows-desktop",
+    "displayName":  "Windows Desktop Control",
+    "version":  "5.0.0",
+    "description":  "Local Windows desktop control plugin for Antigravity: Win32 SendInput with hardware scan codes, cached UI Automation (document-first), Set-of-Mark tagging, batched actions, and a click-through border overlay.",
+    "author":  {
+                   "name":  "Abylai B.",
+                   "url":  "https://github.com/Abylaiski"
+               },
+    "homepage":  "https://github.com/Abylaiski/windows-desktop-mcp",
+    "repository":  "https://github.com/Abylaiski/windows-desktop-mcp",
+    "suggestedPrompts":  [
+                             "Inspect the active window UI tree and list its controls",
+                             "Open an app from the Start menu and walk through a workflow",
+                             "Audit settings in an open desktop app or browser window"
+                         ]
 }

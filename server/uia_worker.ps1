@@ -1,9 +1,9 @@
-﻿# Persistent Windows UI Automation Worker (v4.1 — Pinpoint Accuracy Edition)
-# Fixes missed clicks by:
-#   1. Setting Per-Monitor DPI Awareness V2 before UIA queries (100% physical pixels)
-#   2. Prioritizing Web/App Document content subtrees FIRST so browser tabs/bookmarks
-#      never starve page buttons, links, and inputs out of the [1..N] ref budget
-#   3. Bulk 1-call CacheRequest (TreeScope.Subtree) + strict window-rect clamping
+﻿# Persistent Windows UI Automation + Native WinRT OCR Worker (v5.0)
+# - Per-Monitor DPI Awareness V2 (100% physical pixels)
+# - Bulk 1-call CacheRequest (TreeScope.Subtree) with Document-first prioritization
+# - Tracks content_count separately from titlebar chrome so blind UIA windows auto-fallback
+# - Captures named clickable Text/Group/Custom/Image controls inside Document/content
+# - Native Windows 10/11 WinRT OCR (Windows.Media.Ocr) with word & line bounding boxes
 
 $ErrorActionPreference = "Stop"
 [Console]::InputEncoding = [System.Text.Encoding]::UTF8
@@ -11,11 +11,12 @@ $ErrorActionPreference = "Stop"
 
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
 
 Add-Type @"
 using System;
 using System.Runtime.InteropServices;
-public static class Win32UiaWorkerV41 {
+public static class Win32UiaWorkerV5 {
     [DllImport("user32.dll")]
     public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")]
@@ -23,18 +24,139 @@ public static class Win32UiaWorkerV41 {
 }
 "@
 
-try { [Win32UiaWorkerV41]::SetProcessDpiAwarenessContext([IntPtr](-4)) | Out-Null } catch {}
+try { [Win32UiaWorkerV5]::SetProcessDpiAwarenessContext([IntPtr](-4)) | Out-Null } catch {}
 
-$walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+# Load WinRT OCR types once at startup (zero per-call overhead)
+$script:OcrReady = $false
+$script:OcrEngines = @{}
+try {
+    [Windows.Storage.StorageFile, Windows.Storage, ContentType = WindowsRuntime] | Out-Null
+    [Windows.Storage.FileAccessMode, Windows.Storage, ContentType = WindowsRuntime] | Out-Null
+    [Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics.Imaging, ContentType = WindowsRuntime] | Out-Null
+    [Windows.Graphics.Imaging.SoftwareBitmap, Windows.Graphics.Imaging, ContentType = WindowsRuntime] | Out-Null
+    [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime] | Out-Null
+    [Windows.Media.Ocr.OcrResult, Windows.Foundation, ContentType = WindowsRuntime] | Out-Null
+    [Windows.Globalization.Language, Windows.Foundation, ContentType = WindowsRuntime] | Out-Null
+
+    $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+        $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+    })[0]
+
+    function Await-WinRT {
+        param($WinRtTask, [Type]$ResultType)
+        $netTask = $asTaskGeneric.MakeGenericMethod($ResultType).Invoke($null, @($WinRtTask))
+        $netTask.Wait(-1) | Out-Null
+        return $netTask.Result
+    }
+
+    foreach ($lang in [Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages) {
+        $eng = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($lang)
+        if ($null -ne $eng) {
+            $script:OcrEngines[$lang.LanguageTag.ToLowerInvariant()] = $eng
+        }
+    }
+    if ($script:OcrEngines.Count -eq 0) {
+        $defEng = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+        if ($null -ne $defEng) { $script:OcrEngines["default"] = $defEng }
+    }
+    $script:OcrReady = ($script:OcrEngines.Count -gt 0)
+} catch {
+    $script:OcrReady = $false
+}
+
+function Invoke-WinOcr {
+    param(
+        [string]$ImagePath,
+        [string]$Lang = "auto",
+        [string]$Filter = ""
+    )
+    if (-not $script:OcrReady) {
+        return @{ ok = $false; error = "Windows.Media.Ocr unavailable"; lines = @(); words = @() }
+    }
+    if (-not (Test-Path -LiteralPath $ImagePath)) {
+        return @{ ok = $false; error = "Image file not found: $ImagePath"; lines = @(); words = @() }
+    }
+
+    # Pick best OCR engine: prefer 'ru' when available (recognizes both Cyrillic & Latin), else en-us / first
+    $engine = $null
+    $langLow = if ($Lang) { $Lang.ToLowerInvariant() } else { "auto" }
+    if ($langLow -ne "auto" -and $script:OcrEngines.ContainsKey($langLow)) {
+        $engine = $script:OcrEngines[$langLow]
+    } elseif ($script:OcrEngines.ContainsKey("ru")) {
+        $engine = $script:OcrEngines["ru"]
+    } elseif ($script:OcrEngines.ContainsKey("en-us")) {
+        $engine = $script:OcrEngines["en-us"]
+    } else {
+        $engine = ($script:OcrEngines.Values | Select-Object -First 1)
+    }
+
+    $sf = Await-WinRT ([Windows.Storage.StorageFile]::GetFileFromPathAsync($ImagePath)) ([Windows.Storage.StorageFile])
+    $stream = Await-WinRT ($sf.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
+    try {
+        $decoder = Await-WinRT ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+        $bitmap = Await-WinRT ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+        try {
+            $ocrRes = Await-WinRT ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
+            $filterLower = if ($Filter) { $Filter.ToLowerInvariant() } else { "" }
+            $linesOut = New-Object System.Collections.Generic.List[object]
+            $wordsOut = New-Object System.Collections.Generic.List[object]
+
+            foreach ($line in $ocrRes.Lines) {
+                $lText = $line.Text.Trim()
+                if ($lText.Length -eq 0) { continue }
+                $minX = 999999.0; $minY = 999999.0; $maxX = 0.0; $maxY = 0.0
+                foreach ($w in $line.Words) {
+                    $br = $w.BoundingRect
+                    if ($br.X -lt $minX) { $minX = $br.X }
+                    if ($br.Y -lt $minY) { $minY = $br.Y }
+                    if (($br.X + $br.Width) -gt $maxX) { $maxX = $br.X + $br.Width }
+                    if (($br.Y + $br.Height) -gt $maxY) { $maxY = $br.Y + $br.Height }
+
+                    $wText = $w.Text.Trim()
+                    if ($filterLower.Length -eq 0 -or $wText.ToLowerInvariant().Contains($filterLower)) {
+                        $wordsOut.Add([PSCustomObject]@{
+                            text = $wText
+                            rect = @([int][Math]::Round($br.X), [int][Math]::Round($br.Y), [int][Math]::Round($br.X + $br.Width), [int][Math]::Round($br.Y + $br.Height))
+                            center = @([int][Math]::Round($br.X + $br.Width / 2.0), [int][Math]::Round($br.Y + $br.Height / 2.0))
+                        })
+                    }
+                }
+                if ($maxX -gt $minX -and $maxY -gt $minY) {
+                    if ($filterLower.Length -eq 0 -or $lText.ToLowerInvariant().Contains($filterLower)) {
+                        $linesOut.Add([PSCustomObject]@{
+                            text = $lText
+                            rect = @([int][Math]::Round($minX), [int][Math]::Round($minY), [int][Math]::Round($maxX), [int][Math]::Round($maxY))
+                            center = @([int][Math]::Round(($minX + $maxX) / 2.0), [int][Math]::Round(($minY + $maxY) / 2.0))
+                        })
+                    }
+                }
+            }
+            return @{
+                ok = $true
+                lang = $engine.RecognizerLanguage.LanguageTag
+                line_count = $linesOut.Count
+                word_count = $wordsOut.Count
+                lines = $linesOut
+                words = $wordsOut
+            }
+        } finally {
+            $bitmap.Dispose()
+        }
+    } finally {
+        $stream.Dispose()
+    }
+}
+
 $notSupported = [System.Windows.Automation.AutomationElement]::NotSupported
 $docCondition = New-Object System.Windows.Automation.PropertyCondition(
     [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
     [System.Windows.Automation.ControlType]::Document
 )
-$interactiveTypes = @(
+$strictInteractiveTypes = @(
     "Button", "Edit", "ComboBox", "CheckBox", "RadioButton",
     "TabItem", "MenuItem", "Hyperlink", "ListItem", "TreeItem", "Slider", "SplitButton"
 )
+$softClickableTypes = @("Text", "Group", "Custom", "Image")
 
 $subtreeCache = New-Object System.Windows.Automation.CacheRequest
 $subtreeCache.TreeScope = [System.Windows.Automation.TreeScope]::Subtree
@@ -54,6 +176,7 @@ function Collect-CachedSubtree {
         [int]$MaxNodes,
         [int]$MaxDepth,
         [bool]$InteractiveOnly,
+        [bool]$IncludeSoftClickable,
         [System.Collections.Generic.List[object]]$Results,
         [System.Collections.Generic.HashSet[string]]$SeenKeys
     )
@@ -61,7 +184,7 @@ function Collect-CachedSubtree {
     $queue.Enqueue(@{ el = $StartEl; depth = 0 })
 
     $visited = 0
-    $maxVisit = 3000
+    $maxVisit = 3200
 
     while ($queue.Count -gt 0 -and $Results.Count -lt $MaxNodes -and $visited -lt $maxVisit) {
         $item = $queue.Dequeue()
@@ -77,10 +200,10 @@ function Collect-CachedSubtree {
             $offscreen = $c.IsOffscreen
 
             $hasBounds = (-not $offscreen) -and (-not [double]::IsInfinity($rect.Width)) -and ($rect.Width -gt 4) -and ($rect.Height -gt 4)
-            $isInteractive = $ctype -in $interactiveTypes
+            $isStrict = $ctype -in $strictInteractiveTypes
+            $isSoft = $IncludeSoftClickable -and ($ctype -in $softClickableTypes) -and ($name.Length -gt 0) -and ($rect.Width -lt 600) -and ($rect.Height -lt 140)
 
             if ($hasBounds) {
-                # Clamp to visible window bounds so scrolled-out elements are never clicked
                 $l = [Math]::Max($rect.Left, $ClipRect.Left)
                 $t = [Math]::Max($rect.Top, $ClipRect.Top)
                 $r = [Math]::Min($rect.Right, $ClipRect.Right)
@@ -97,9 +220,9 @@ function Collect-CachedSubtree {
                     } catch {}
 
                     $include = if ($InteractiveOnly) {
-                        $isInteractive -and (($name.Length -gt 0) -or ($ctype -in @("Edit", "Button", "ComboBox")))
+                        ($isStrict -and (($name.Length -gt 0) -or ($ctype -in @("Edit", "Button", "ComboBox")))) -or $isSoft
                     } else {
-                        ($name.Length -gt 0) -or ($val.Length -gt 0) -or $isInteractive
+                        ($name.Length -gt 0) -or ($val.Length -gt 0) -or $isStrict
                     }
 
                     if ($include) {
@@ -148,12 +271,12 @@ function Get-UiaNodes {
     )
 
     if ($Hwnd -eq 0) {
-        $targetPtr = [Win32UiaWorkerV41]::GetForegroundWindow()
+        $targetPtr = [Win32UiaWorkerV5]::GetForegroundWindow()
     } else {
         $targetPtr = [IntPtr]$Hwnd
     }
     if ($targetPtr -eq [IntPtr]::Zero) {
-        return @{ window = ""; mode = "none"; count = 0; nodes = @() }
+        return @{ window = ""; mode = "none"; count = 0; content_count = 0; nodes = @() }
     }
 
     $filterLower = if ($Filter) { $Filter.ToLowerInvariant() } else { "" }
@@ -168,8 +291,6 @@ function Get-UiaNodes {
             $clipRect = New-Object System.Windows.Rect(0, 0, 10000, 10000)
         }
 
-        # PRIORITY 1: If this is a browser / Electron / WebView2 window, prefetch its Document content FIRST!
-        # That guarantees webpage buttons/links/inputs get refs [1..N] instead of being crowded out by 40 tabs/bookmarks.
         $docEl = $null
         try {
             $subtreeCache.Push()
@@ -182,10 +303,9 @@ function Get-UiaNodes {
 
         if ($null -ne $docEl) {
             $docBudget = [Math]::Max(20, [int]($MaxNodes * 0.8))
-            Collect-CachedSubtree -StartEl $docEl -ClipRect $clipRect -FilterLower $filterLower -MaxNodes $docBudget -MaxDepth $MaxDepth -InteractiveOnly $InteractiveOnly -Results $results -SeenKeys $seenKeys
+            Collect-CachedSubtree -StartEl $docEl -ClipRect $clipRect -FilterLower $filterLower -MaxNodes $docBudget -MaxDepth $MaxDepth -InteractiveOnly $InteractiveOnly -IncludeSoftClickable $true -Results $results -SeenKeys $seenKeys
         }
 
-        # PRIORITY 2: Also include top-level window controls (address bar, tabs, toolbar) with remaining budget
         if ($results.Count -lt $MaxNodes) {
             $cachedRoot = $null
             $subtreeCache.Push()
@@ -195,18 +315,26 @@ function Get-UiaNodes {
                 $subtreeCache.Pop()
             }
             if ($null -ne $cachedRoot) {
-                Collect-CachedSubtree -StartEl $cachedRoot -ClipRect $clipRect -FilterLower $filterLower -MaxNodes $MaxNodes -MaxDepth ([Math]::Min(8, $MaxDepth)) -InteractiveOnly $InteractiveOnly -Results $results -SeenKeys $seenKeys
+                Collect-CachedSubtree -StartEl $cachedRoot -ClipRect $clipRect -FilterLower $filterLower -MaxNodes $MaxNodes -MaxDepth ([Math]::Min(8, $MaxDepth)) -InteractiveOnly $InteractiveOnly -IncludeSoftClickable $false -Results $results -SeenKeys $seenKeys
             }
+        }
+
+        # Count real content elements below the window titlebar (top 60px) so titlebar-only windows trigger visual fallback
+        $chromeCutoff = $clipRect.Top + 60
+        $contentCount = 0
+        foreach ($n in $results) {
+            if ($n.center[1] -gt $chromeCutoff) { $contentCount++ }
         }
 
         return @{
             window = $winName
             mode = if ($null -ne $docEl) { "cache_document_first" } else { "cache_request" }
             count = $results.Count
+            content_count = $contentCount
             nodes = $results
         }
     } catch {
-        return @{ window = ""; mode = "error"; error = $_.Exception.Message; count = 0; nodes = @() }
+        return @{ window = ""; mode = "error"; error = $_.Exception.Message; count = 0; content_count = 0; nodes = @() }
     }
 }
 
@@ -226,11 +354,12 @@ function Get-WindowText {
         window = $data.window
         mode = $data.mode
         line_count = $lines.Count
+        content_count = $data.content_count
         text = ($lines -join "`n")
     }
 }
 
-Write-Output '{"ready":true,"version":"4.1"}'
+Write-Output (@{ ready = $true; version = "5.0"; ocr_ready = $script:OcrReady; ocr_langs = @($script:OcrEngines.Keys) } | ConvertTo-Json -Compress)
 
 while ($true) {
     $line = [Console]::In.ReadLine()
@@ -242,6 +371,13 @@ while ($true) {
         $op = if ($req.op) { $req.op } else { "tree" }
         $hwnd = if ($null -ne $req.hwnd) { [long]$req.hwnd } else { 0 }
         if ($op -eq "quit") { break }
+        elseif ($op -eq "ocr") {
+            $imgPath = [string]$req.image_path
+            $lang = if ($req.lang) { [string]$req.lang } else { "auto" }
+            $filter = if ($req.filter) { [string]$req.filter } else { "" }
+            $res = Invoke-WinOcr -ImagePath $imgPath -Lang $lang -Filter $filter
+            Write-Output ($res | ConvertTo-Json -Depth 5 -Compress)
+        }
         elseif ($op -eq "text") {
             $maxItems = if ($null -ne $req.max_items) { [int]$req.max_items } else { 250 }
             $res = Get-WindowText -Hwnd $hwnd -MaxItems $maxItems
