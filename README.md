@@ -1,7 +1,7 @@
-# windows-desktop-mcp
+# wdesk
 
-[![CI](https://github.com/Abylaiski/windows-desktop-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/Abylaiski/windows-desktop-mcp/actions/workflows/ci.yml)
-[![Windows](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6)](https://github.com/Abylaiski/windows-desktop-mcp)
+[![CI](https://github.com/Abylaiski/wdesk/actions/workflows/ci.yml/badge.svg)](https://github.com/Abylaiski/wdesk/actions/workflows/ci.yml)
+[![Windows](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6)](https://github.com/Abylaiski/wdesk)
 [![Python](https://img.shields.io/badge/python-3.10%2B-3776AB)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
@@ -79,8 +79,8 @@ Run `python benchmarks/bench.py` on your own machine to reproduce.
 ## Quickstart
 
 ```powershell
-git clone https://github.com/Abylaiski/windows-desktop-mcp.git
-cd windows-desktop-mcp
+git clone https://github.com/Abylaiski/wdesk.git
+cd wdesk
 ```
 
 ### CLI-first agents (Claude Code, Codex, Gemini CLI, or terminal)

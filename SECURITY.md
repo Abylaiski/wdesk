@@ -12,4 +12,4 @@ Built-in safety controls:
 
 ## Reporting a Vulnerability
 
-If you find a security issue (for example, a policy bypass or unsafe shell handling), please open a private security advisory on GitHub at https://github.com/Abylaiski/windows-desktop-mcp/security/advisories/new rather than posting an exploit in a public issue.
+If you find a security issue (for example, a policy bypass or unsafe shell handling), please open a private security advisory on GitHub at https://github.com/Abylaiski/wdesk/security/advisories/new rather than posting an exploit in a public issue.
