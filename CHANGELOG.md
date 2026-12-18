@@ -2,6 +2,12 @@
 
 All notable changes to `windows-desktop-mcp` are documented here.
 
+## [5.2.0] - 2026-12-19
+### Added
+- Hybrid **MCP + CLI** architecture: added `cli/wdesk.py` and `wdesk.cmd` for CLI-first agents (Claude Code, Codex, Gemini CLI) and shell scripting with zero MCP schema context overhead.
+- Authenticated loopback daemon mode (`server/windows_desktop_mcp.py --daemon`) with per-session random token and idle auto-exit so UIA/OCR workers, overlay, and `snapshot_id` refs stay warm across consecutive CLI calls.
+- Unit tests for daemon auto-start, token auth rejection, and clean shutdown (`tests/test_cli_v52.py`).
+
 ## [5.1.0] - 2026-12-17
 ### Added
 - `desktop_annotate` tool and `op: "annotate"` in `desktop_batch` for click-through highlight boxes, circles, and floating captions (`UIA -> OCR` auto-resolution).

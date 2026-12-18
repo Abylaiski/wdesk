@@ -7,7 +7,7 @@
 
 Local Windows 10/11 desktop control MCP server and Antigravity plugin. Built directly on Win32 (`ctypes`), `.NET UIAutomationClient`, `Windows.Media.Ocr`, and GDI `BitBlt` with `Pillow` as the only external Python package.
 
-Works with **Google Antigravity**, **Claude Desktop**, **Cursor**, and any stdio MCP client.
+Works with **Google Antigravity**, **Claude Desktop**, **Cursor**, any stdio MCP client, **and CLI-first agents** (**Claude Code**, **Codex**, **Gemini CLI**) via the included `wdesk` CLI.
 
 <p align="center">
   <img src="assets/demo.gif" alt="windows-desktop-mcp live demo: red control overlay, UIA highlight and circle annotations, batched Calculator clicks, and Unicode Notepad typing" width="820">
@@ -81,6 +81,19 @@ Run `python benchmarks/bench.py` on your own machine to reproduce.
 ```powershell
 git clone https://github.com/Abylaiski/windows-desktop-mcp.git
 cd windows-desktop-mcp
+```
+
+### CLI-first agents (Claude Code, Codex, Gemini CLI, or terminal)
+
+Prefer zero-context-bloat CLI calls over MCP tool schemas? Use `wdesk.cmd` (or `python cli/wdesk.py`). It auto-starts a warm loopback daemon (`windows_desktop_mcp.py --daemon`, authenticated with a per-session token) so UIA (~27 ms), local OCR (~10 ms), overlay, and `snapshot_id` refs stay hot across commands:
+
+```powershell
+.\wdesk.cmd windows
+.\wdesk.cmd observe
+.\wdesk.cmd click-text "Settings"
+.\wdesk.cmd annotate --text "Seven" --caption "UIA CacheRequest"
+.\wdesk.cmd batch '[{"op":"click_text","text":"7"},{"op":"click_text","text":"Multiply by"},{"op":"click_text","text":"6"},{"op":"click_text","text":"Equals"}]'
+.\wdesk.cmd daemon stop
 ```
 
 ### Antigravity plugin

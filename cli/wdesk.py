@@ -1,0 +1,298 @@
+#!/usr/bin/env python3
+"""
+wdesk - Fast CLI interface for windows-desktop-mcp (v5.2.0).
+
+Auto-starts a warm loopback daemon (`windows_desktop_mcp.py --daemon`) so
+UIA CacheRequest (~27 ms), local Windows OCR (~10 ms), overlay, and snapshot_id
+refs stay hot across consecutive CLI commands.
+
+Works with Claude Code, Codex, Gemini CLI, Cursor, scripts, or direct terminal use.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+REPO_ROOT = os.path.dirname(SCRIPT_DIR)
+SERVER_SCRIPT = os.path.join(REPO_ROOT, "server", "windows_desktop_mcp.py")
+DAEMON_FILE = os.path.join(tempfile.gettempdir(), "windows_desktop_mcp", "daemon.json")
+
+
+def _configure_utf8() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
+def _read_daemon_info() -> dict[str, Any] | None:
+    if not os.path.exists(DAEMON_FILE):
+        return None
+    try:
+        with open(DAEMON_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def _send_daemon(info: dict[str, Any], method: str, params: dict[str, Any] | None = None, timeout: float = 30.0) -> dict[str, Any]:
+    payload = {
+        "token": info["token"],
+        "method": method,
+        "params": params or {},
+    }
+    with socket.create_connection((info["host"], int(info["port"])), timeout=timeout) as sock:
+        sock.settimeout(timeout)
+        sock.sendall((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
+        buf = b""
+        while b"\n" not in buf:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+    line = buf.split(b"\n", 1)[0].decode("utf-8", errors="replace").strip()
+    if not line:
+        raise RuntimeError("Empty response from wdesk daemon")
+    return json.loads(line)
+
+
+def _ensure_daemon(idle_timeout: float = 600.0) -> dict[str, Any]:
+    info = _read_daemon_info()
+    if info:
+        try:
+            ping = _send_daemon(info, "ping", timeout=1.5)
+            if ping.get("ok"):
+                return info
+        except Exception:
+            pass
+
+    if not os.path.exists(SERVER_SCRIPT):
+        raise FileNotFoundError(f"Server script not found: {SERVER_SCRIPT}")
+
+    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+    env = os.environ.copy()
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUNBUFFERED"] = "1"
+    subprocess.Popen(
+        [sys.executable, "-u", SERVER_SCRIPT, "--daemon", "--idle-timeout", str(idle_timeout)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        env=env,
+        creationflags=creation_flags,
+    )
+
+    deadline = time.monotonic() + 6.0
+    while time.monotonic() < deadline:
+        info = _read_daemon_info()
+        if info:
+            try:
+                ping = _send_daemon(info, "ping", timeout=1.0)
+                if ping.get("ok"):
+                    return info
+            except Exception:
+                pass
+        time.sleep(0.1)
+    raise RuntimeError("Timed out waiting for wdesk daemon to start")
+
+
+def _call_tool(name: str, arguments: dict[str, Any], save_image: str = "") -> int:
+    info = _ensure_daemon()
+    resp = _send_daemon(info, "tools/call", {"name": name, "arguments": arguments})
+    content = resp.get("content") or []
+    text_out = ""
+    for item in content:
+        if item.get("type") == "text":
+            text_out = item.get("text", "")
+        elif item.get("type") == "image" and save_image:
+            raw = base64.b64decode(item.get("data", ""))
+            with open(save_image, "wb") as f:
+                f.write(raw)
+    if text_out:
+        print(text_out)
+    elif not resp.get("ok"):
+        print(json.dumps(resp, ensure_ascii=False))
+    return 0 if (resp.get("ok") and not resp.get("isError")) else 1
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="wdesk", description="Fast Windows desktop control CLI (backed by warm windows-desktop-mcp daemon).")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("windows", help="List visible top-level windows")
+
+    p_focus = sub.add_parser("focus", help="Focus a window by title/process substring or hwnd")
+    p_focus.add_argument("target", help="Window title/process substring or integer hwnd")
+
+    p_obs = sub.add_parser("observe", help="Set-of-Mark observation (UIA/OCR refs + annotated screenshot)")
+    p_obs.add_argument("--filter", default="")
+    p_obs.add_argument("--max", type=int, default=90)
+    p_obs.add_argument("--out", default="", help="Optional path to save the annotated JPEG")
+
+    p_uia = sub.add_parser("uia", help="Query cached UIA tree")
+    p_uia.add_argument("--filter", default="")
+    p_uia.add_argument("--max", type=int, default=80)
+    p_uia.add_argument("--interactive", action="store_true")
+
+    p_ocr = sub.add_parser("ocr", help="Run local Windows.Media.Ocr on active window")
+    p_ocr.add_argument("--filter", default="")
+    p_ocr.add_argument("--max", type=int, default=90)
+
+    sub.add_parser("text", help="Extract visible text from active window via UIA")
+
+    p_click = sub.add_parser("click", help="Click at (x, y)")
+    p_click.add_argument("x", type=float)
+    p_click.add_argument("y", type=float)
+    p_click.add_argument("--button", choices=["left", "right", "middle"], default="left")
+    p_click.add_argument("--clicks", type=int, default=1)
+    p_click.add_argument("--space", choices=["image", "normalized", "screen"], default="image")
+
+    p_cref = sub.add_parser("click-ref", help="Click element by ref ID from observe/uia/ocr")
+    p_cref.add_argument("ref", type=int)
+    p_cref.add_argument("--snapshot-id", type=int, default=None)
+    p_cref.add_argument("--button", choices=["left", "right", "middle"], default="left")
+    p_cref.add_argument("--clicks", type=int, default=1)
+    p_cref.add_argument("--keep-overlay", action="store_true")
+
+    p_ctext = sub.add_parser("click-text", help="Find element by text (UIA -> OCR) and click it")
+    p_ctext.add_argument("text")
+    p_ctext.add_argument("--button", choices=["left", "right", "middle"], default="left")
+    p_ctext.add_argument("--clicks", type=int, default=1)
+    p_ctext.add_argument("--keep-overlay", action="store_true")
+
+    p_type = sub.add_parser("type", help="Type Unicode text")
+    p_type.add_argument("text")
+    p_type.add_argument("--enter", action="store_true")
+    p_type.add_argument("--clear", action="store_true")
+
+    p_key = sub.add_parser("key", help="Press key or hotkey combo (e.g. ctrl+c, alt+tab, win+r)")
+    p_key.add_argument("combo")
+    p_key.add_argument("--repeat", type=int, default=1)
+
+    p_scroll = sub.add_parser("scroll", help="Scroll mouse wheel (+ up, - down)")
+    p_scroll.add_argument("clicks", type=int)
+
+    p_ann = sub.add_parser("annotate", help="Draw click-through highlight box/circle/caption on screen")
+    p_ann.add_argument("--action", choices=["highlight", "circle", "clear"], default="highlight")
+    p_ann.add_argument("--text", default="")
+    p_ann.add_argument("--ref", type=int, default=None)
+    p_ann.add_argument("--caption", default="")
+    p_ann.add_argument("--color", choices=["red", "cyan", "green", "yellow"], default="cyan")
+    p_ann.add_argument("--ttl", type=float, default=6.0)
+
+    p_batch = sub.add_parser("batch", help="Execute JSON array of desktop_batch actions")
+    p_batch.add_argument("actions_json", help="JSON array of action objects")
+    p_batch.add_argument("--return-mode", choices=["uia", "ocr", "observe", "screenshot", "none"], default="uia")
+    p_batch.add_argument("--keep-overlay", action="store_true")
+    p_batch.add_argument("--out", default="", help="Optional path to save returned screenshot")
+
+    p_shot = sub.add_parser("screenshot", help="Capture JPEG screenshot")
+    p_shot.add_argument("--grid", action="store_true")
+    p_shot.add_argument("--out", default="", help="Optional path to save JPEG")
+
+    p_ov = sub.add_parser("overlay", help="Show or hide red control border")
+    p_ov.add_argument("state", choices=["on", "off"])
+    p_ov.add_argument("--status", default="")
+
+    p_clip = sub.add_parser("clipboard", help="Get or set Windows clipboard text")
+    p_clip.add_argument("action", choices=["get", "set"])
+    p_clip.add_argument("text", nargs="?", default="")
+
+    p_daemon = sub.add_parser("daemon", help="Inspect or stop the warm background daemon")
+    p_daemon.add_argument("action", choices=["status", "stop"])
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    _configure_utf8()
+    args = build_parser().parse_args(argv)
+
+    if args.cmd == "daemon":
+        info = _read_daemon_info()
+        if args.action == "status":
+            if not info:
+                print(json.dumps({"running": False}))
+                return 0
+            try:
+                ping = _send_daemon(info, "ping", timeout=1.5)
+                print(json.dumps({"running": bool(ping.get("ok")), **ping}))
+            except Exception:
+                print(json.dumps({"running": False, "stale_file": True}))
+            return 0
+        if args.action == "stop":
+            if not info:
+                print(json.dumps({"stopped": False, "reason": "not_running"}))
+                return 0
+            try:
+                res = _send_daemon(info, "daemon/stop", timeout=2.0)
+                print(json.dumps({"stopped": True, **res}))
+            except Exception as exc:
+                print(json.dumps({"stopped": False, "error": str(exc)}))
+            return 0
+
+    if args.cmd == "windows":
+        return _call_tool("desktop_list_windows", {})
+    if args.cmd == "focus":
+        params = {"hwnd": int(args.target)} if args.target.isdigit() else {"title_contains": args.target}
+        return _call_tool("desktop_focus_window", params)
+    if args.cmd == "observe":
+        return _call_tool("desktop_observe", {"filter": args.filter, "max_elements": args.max}, save_image=args.out)
+    if args.cmd == "uia":
+        return _call_tool("desktop_ui_tree", {"filter": args.filter, "max_nodes": args.max, "interactive_only": args.interactive})
+    if args.cmd == "ocr":
+        return _call_tool("desktop_ocr", {"filter": args.filter, "max_items": args.max})
+    if args.cmd == "text":
+        return _call_tool("desktop_extract_text", {})
+    if args.cmd == "click":
+        return _call_tool("desktop_click", {"x": args.x, "y": args.y, "button": args.button, "clicks": args.clicks, "coord_space": args.space})
+    if args.cmd == "click-ref":
+        act: dict[str, Any] = {"op": "click_ref", "ref": args.ref, "button": args.button, "clicks": args.clicks}
+        if args.snapshot_id is not None:
+            act["snapshot_id"] = args.snapshot_id
+        return _call_tool("desktop_batch", {"actions": [act], "return_mode": "uia", "keep_overlay": args.keep_overlay})
+    if args.cmd == "click-text":
+        act = {"op": "click_text", "text": args.text, "button": args.button, "clicks": args.clicks}
+        return _call_tool("desktop_batch", {"actions": [act], "return_mode": "uia", "keep_overlay": args.keep_overlay})
+    if args.cmd == "type":
+        return _call_tool("desktop_type", {"text": args.text, "press_enter": args.enter, "clear_first": args.clear})
+    if args.cmd == "key":
+        return _call_tool("desktop_key", {"key": args.combo, "repeat": args.repeat})
+    if args.cmd == "scroll":
+        return _call_tool("desktop_scroll", {"clicks": args.clicks, "screenshot_after": False})
+    if args.cmd == "annotate":
+        params: dict[str, Any] = {"action": args.action, "color": args.color, "ttl_sec": args.ttl}
+        if args.text:
+            params["text"] = args.text
+        if args.ref is not None:
+            params["ref"] = args.ref
+        if args.caption:
+            params["label"] = args.caption
+        return _call_tool("desktop_annotate", params)
+    if args.cmd == "batch":
+        actions = json.loads(args.actions_json)
+        return _call_tool("desktop_batch", {"actions": actions, "return_mode": args.return_mode, "keep_overlay": args.keep_overlay}, save_image=args.out)
+    if args.cmd == "screenshot":
+        return _call_tool("desktop_screenshot", {"grid": args.grid}, save_image=args.out)
+    if args.cmd == "overlay":
+        return _call_tool("desktop_overlay", {"active": args.state == "on", "status": args.status})
+    if args.cmd == "clipboard":
+        return _call_tool("desktop_clipboard", {"action": args.action, "text": args.text})
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

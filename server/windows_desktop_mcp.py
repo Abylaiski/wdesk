@@ -2673,7 +2673,7 @@ def main() -> None:
                         "result": {
                             "protocolVersion": proto,
                             "capabilities": {"tools": {"listChanged": False}},
-                            "serverInfo": {"name": "windows-desktop-mcp", "version": "5.1.0"},
+                            "serverInfo": {"name": "windows-desktop-mcp", "version": "5.2.0"},
                         },
                     }
                 )
@@ -2714,5 +2714,108 @@ def main() -> None:
             _write_message({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32603, "message": str(exc)}})
 
 
+def run_daemon(idle_timeout_sec: float = 600.0) -> None:
+    """Loopback-only authenticated JSON-RPC daemon for fast warm CLI (`wdesk`) calls."""
+    import secrets
+    import socket
+
+    daemon_file = os.path.join(STATE.temp_dir, "daemon.json")
+    token = secrets.token_hex(24)
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    port = int(srv.getsockname()[1])
+    srv.listen(8)
+    srv.settimeout(1.0)
+
+    info = {"host": "127.0.0.1", "port": port, "token": token, "pid": os.getpid(), "version": "5.2.0"}
+    with open(daemon_file, "w", encoding="utf-8") as f:
+        json.dump(info, f)
+
+    def _cleanup_daemon_file() -> None:
+        try:
+            if os.path.exists(daemon_file):
+                with open(daemon_file, "r", encoding="utf-8") as rf:
+                    cur = json.load(rf)
+                if cur.get("pid") == os.getpid():
+                    os.remove(daemon_file)
+        except Exception:
+            pass
+
+    atexit.register(_cleanup_daemon_file)
+    last_activity = time.monotonic()
+    running = True
+
+    try:
+        while running:
+            if idle_timeout_sec > 0 and (time.monotonic() - last_activity) > idle_timeout_sec:
+                break
+            try:
+                conn, _addr = srv.accept()
+            except socket.timeout:
+                continue
+            last_activity = time.monotonic()
+            with conn:
+                conn.settimeout(30.0)
+                buf = b""
+                while b"\n" not in buf and len(buf) < 4 * 1024 * 1024:
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        break
+                    buf += chunk
+                line = buf.split(b"\n", 1)[0].decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                try:
+                    req = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    resp = {"ok": False, "error": f"Invalid JSON: {exc}"}
+                    conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+                    continue
+
+                if req.get("token") != token:
+                    resp = {"ok": False, "error": "Unauthorized"}
+                    conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+                    continue
+
+                method = req.get("method", "")
+                params = req.get("params") or {}
+                if method == "ping":
+                    resp = {"ok": True, "pid": os.getpid(), "port": port, "version": "5.2.0"}
+                elif method == "daemon/stop":
+                    resp = {"ok": True, "stopping": True}
+                    running = False
+                elif method == "tools/list":
+                    resp = {"ok": True, "tools": TOOLS}
+                elif method == "tools/call":
+                    tool_name = params.get("name", "")
+                    tool_args = params.get("arguments") or {}
+                    try:
+                        content = handle_tool_call(tool_name, tool_args)
+                        resp = {"ok": True, "content": content, "isError": False}
+                    except Exception as exc:
+                        resp = {"ok": False, "content": [{"type": "text", "text": f"Error in {tool_name}: {exc}"}], "isError": True}
+                else:
+                    resp = {"ok": False, "error": f"Method not found: {method}"}
+                conn.sendall((json.dumps(resp, ensure_ascii=False) + "\n").encode("utf-8"))
+    finally:
+        srv.close()
+        OVERLAY.hide()
+        UIA.stop()
+        OCR.stop()
+        _cleanup_daemon_file()
+
+
 if __name__ == "__main__":
-    main()
+    if "--daemon" in sys.argv:
+        idle = 600.0
+        for i, a in enumerate(sys.argv):
+            if a == "--idle-timeout" and i + 1 < len(sys.argv):
+                try:
+                    idle = float(sys.argv[i + 1])
+                except ValueError:
+                    pass
+        run_daemon(idle_timeout_sec=idle)
+    else:
+        main()
