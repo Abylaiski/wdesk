@@ -2561,6 +2561,23 @@ TOOLS: list[dict[str, Any]] = [
 ]
 
 
+LEAN_TOOL_NAMES = {
+    "desktop_batch",
+    "desktop_observe",
+    "desktop_annotate",
+    "desktop_confirm",
+    "desktop_list_windows",
+    "desktop_overlay",
+}
+
+
+def _get_exposed_tools() -> list[dict[str, Any]]:
+    profile = os.environ.get("WINDOWS_DESKTOP_MCP_PROFILE", "full").strip().lower()
+    if profile == "lean":
+        return [t for t in TOOLS if t.get("name") in LEAN_TOOL_NAMES]
+    return TOOLS
+
+
 def _with_optional_screenshot(
     payload: dict[str, Any], screenshot_after: bool, delay_ms: int = 200, grid: bool = False
 ) -> list[dict[str, Any]]:
@@ -3221,14 +3238,14 @@ def main() -> None:
                         "result": {
                             "protocolVersion": proto,
                             "capabilities": {"tools": {"listChanged": False}},
-                            "serverInfo": {"name": "windows-desktop-mcp", "version": "6.1.0"},
+                            "serverInfo": {"name": "windows-desktop-mcp", "version": "6.2.0"},
                         },
                     }
                 )
             elif method == "ping":
                 _write_message({"jsonrpc": "2.0", "id": req_id, "result": {}})
             elif method == "tools/list":
-                _write_message({"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}})
+                _write_message({"jsonrpc": "2.0", "id": req_id, "result": {"tools": _get_exposed_tools()}})
             elif method == "tools/call":
                 tool_name = params.get("name", "")
                 tool_args = params.get("arguments") or {}
@@ -3277,7 +3294,7 @@ def run_daemon(idle_timeout_sec: float = 600.0) -> None:
     srv.listen(8)
     srv.settimeout(1.0)
 
-    info = {"host": "127.0.0.1", "port": port, "token": token, "pid": os.getpid(), "version": "6.1.0"}
+    info = {"host": "127.0.0.1", "port": port, "token": token, "pid": os.getpid(), "version": "6.2.0"}
     with open(daemon_file, "w", encoding="utf-8") as f:
         json.dump(info, f)
 
@@ -3330,12 +3347,12 @@ def run_daemon(idle_timeout_sec: float = 600.0) -> None:
                 method = req.get("method", "")
                 params = req.get("params") or {}
                 if method == "ping":
-                    resp = {"ok": True, "pid": os.getpid(), "port": port, "version": "6.1.0"}
+                    resp = {"ok": True, "pid": os.getpid(), "port": port, "version": "6.2.0"}
                 elif method == "daemon/stop":
                     resp = {"ok": True, "stopping": True}
                     running = False
                 elif method == "tools/list":
-                    resp = {"ok": True, "tools": TOOLS}
+                    resp = {"ok": True, "tools": _get_exposed_tools()}
                 elif method == "tools/call":
                     tool_name = params.get("name", "")
                     tool_args = params.get("arguments") or {}

@@ -43,7 +43,7 @@ class WdeskCliV52Tests(unittest.TestCase):
         self.assertEqual(r2.returncode, 0, msg=r2.stderr)
         status = json.loads(r2.stdout)
         self.assertTrue(status.get("running"))
-        self.assertEqual(status.get("version"), "6.1.0")
+        self.assertEqual(status.get("version"), "6.2.0")
 
         # 3. Rejects invalid auth token on loopback socket
         port = int(status["port"])

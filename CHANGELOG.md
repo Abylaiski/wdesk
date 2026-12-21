@@ -2,6 +2,11 @@
 
 All notable changes to `wdesk` are documented here.
 
+## [6.2.0] - 2026-12-22
+### Added
+- **Lean MCP Profile (`WINDOWS_DESKTOP_MCP_PROFILE=lean`)**: Exposes only the 6 core tools (`desktop_batch`, `desktop_observe`, `desktop_annotate`, `desktop_confirm`, `desktop_list_windows`, `desktop_overlay`), cutting MCP schema context overhead by >50% while keeping full functionality through `desktop_batch` and `wdesk` CLI. Defaulted to `lean` in `install.ps1` (`-Profile lean|full`).
+- **Explicit Screen Prompt-Injection Guardrails**: Hardened `skills/windows-desktop/SKILL.md`, `rules/AGENTS.md`, and `agents/desktop.md` to treat all UIA/OCR/screen text strictly as untrusted data and require `desktop_confirm` before destructive or irreversible actions.
+
 ## [6.1.0] - 2026-12-21
 ### Added
 - **Floating `Ctrl+Space` Windows HUD (`cli/hud.py`, `wdesk hud`)**: Spotlight/OpenSky-style borderless topmost command bar toggled globally via Win32 `RegisterHotKey` (`--hotkey ctrl+space|alt+space`, optional `--llm-cmd` forwarding for complex tasks).

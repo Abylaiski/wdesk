@@ -7,7 +7,9 @@
 
 param(
     [ValidateSet("antigravity", "claude", "print")]
-    [string]$Client = "antigravity"
+    [string]$Client = "antigravity",
+    [ValidateSet("lean", "full")]
+    [string]$Profile = "lean"
 )
 
 $ErrorActionPreference = "Stop"
@@ -25,6 +27,7 @@ if ($Client -eq "print") {
                 env = @{
                     PYTHONIOENCODING = "utf-8"
                     PYTHONUNBUFFERED = "1"
+                    WINDOWS_DESKTOP_MCP_PROFILE = $Profile
                 }
             }
         }
