@@ -17,26 +17,27 @@ Works with **Google Antigravity**, **Claude Desktop**, **Cursor**, any stdio MCP
 
 Most desktop automation MCP servers take a full-screen screenshot after every click, send virtual-key events that break on non-Latin keyboard layouts, and guess coordinates from downscaled images. On a 1440p or 4K monitor, that turns basic multi-step tasks into slow, fragile loops.
 
-`windows-desktop-mcp` replaces that loop with a native Windows stack:
+`wdesk` replaces that loop with a native Windows stack:
 
-- **Tiered perception cascade (UIA -> local OCR -> screenshot)**: `desktop_batch` defaults to `return_mode="uia"`, running a single-call `CacheRequest` (`TreeScope.Subtree`, `AutomationElementMode.None`) in a persistent PowerShell worker (`uia_worker.ps1`) and indexing the `Document` subtree first in Chromium/Electron/WebView2. If a window exposes fewer than 5 content nodes below the titlebar (Canvas, RDP, custom UI), it automatically cascades to local `Windows.Media.Ocr` (`ocr_worker.ps1`) and only falls back to a screenshot when OCR also returns nothing.
-- **On-screen visual annotations (`desktop_annotate`)**: Draw click-through highlight boxes, circles, and floating callout captions directly on the user's live screen by element `ref`, visible `text` (auto-resolved via UIA -> OCR), or coordinates. Useful for guiding a user ("where is the proxy toggle?") without clicking anything.
-- **Snapshot-bound refs, `expect` verification, and popup guard**: Every observation increments `snapshot_id`, so `click_ref` and `type_ref` reject stale refs. `desktop_batch` supports `op: "expect"` (`confirmed` vs `unverified`) and `halt_on_popup` (stops immediately if an unexpected dialog steals foreground focus mid-batch).
-- **Instant `Esc` / mouse takeover (`USER_CONTROL`) and per-app policy**: Serializes mutations behind a lock, aborts immediately (`aborted_by_user`) if the human presses `Esc` (checked during glide, typing, dragging, scrolling, and waits) or moves the mouse >65 px, and blocks input into protected processes (`CredentialUIBroker.exe`, `consent.exe`, password managers, plus `WINDOWS_DESKTOP_BLOCKED_PROCESSES` / `WINDOWS_DESKTOP_READONLY_PROCESSES` env overrides).
-- **Layout-independent input & DPI-aware clicks**: Hardware scan codes (`KEYEVENTF_SCANCODE` via `MapVirtualKeyW`) keep hotkeys (`Ctrl+C`, `Ctrl+L`, `Ctrl+T`) working identically on Cyrillic and Latin layouts. Text uses `KEYEVENTF_UNICODE`. Both Python and PowerShell enable Per-Monitor DPI Awareness V2 (`SetProcessDpiAwarenessContext(-4)`), gliding via `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK` and landing with exact `SetCursorPos`.
-- **Click-through live overlay (`overlay.py`)**: A `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE` Win32 window draws the red control border, status pill, click pulse rings, and guidance annotations while staying excluded from screen capture (`WDA_EXCLUDEFROMCAPTURE`).
+- **Tiered perception cascade (UIA -> local OCR -> screenshot) + Delta Diffs**: `desktop_batch` defaults to `return_mode="uia"`, running a single-pass `CacheRequest` (`TreeScope.Subtree`, `AutomationElementMode.None`) in a persistent PowerShell worker (`uia_worker.ps1`) with in-memory `Document`-first prioritization and `WM_GETOBJECT` wake-up for lazy Electron/Chromium windows. Pass `diff_only=true` (or `wdesk batch --diff`) to return only added/removed elements vs the previous snapshot of the same window (50-70% fewer tokens). When UIA sees fewer than 5 content nodes below the titlebar, it auto-cascades to local `Windows.Media.Ocr` in the same warm worker and only falls back to a screenshot if OCR also returns nothing.
+- **Zero-mouse UIA Control Patterns (`invoke_ref`, `set_value_ref`, `toggle_ref`) + `dry_run`**: Execute native UIA `InvokePattern`, `ValuePattern.SetValue`, and `TogglePattern` directly on elements without moving the cursor (with automatic mouse fallback when unsupported). Pass `dry_run=true` (`wdesk batch --dry-run`) to validate refs and policies before touching input.
+- **On-screen visual annotations (`desktop_annotate`)**: Draw click-through highlight boxes, circles, and floating callout captions across all monitors by element `ref`, visible `text` (auto-resolved via UIA -> OCR), or coordinates. Useful for guiding a user ("where is the proxy toggle?") without clicking anything.
+- **Hybrid `RAWINPUT` + `Esc` human takeover & non-MCP Confirmation Gate (`desktop_confirm`)**: Uses Win32 `RAWINPUT` (`RIDEV_INPUTSINK`, checking hardware `hDevice != NULL` without `SetWindowsHookEx` AV alerts) paired with `GetAsyncKeyState(VK_ESCAPE)` fallback to abort immediately (`aborted_by_user`). `desktop_confirm` shows a native topmost Yes/No dialog (default No) while holding `DESKTOP_LOCK`, preventing synthetic MCP self-approval.
+- **Layout-independent input, `GetGUIThreadInfo`, & multi-monitor DPI awareness**: `MapVirtualKeyExW` (US-QWERTY HKL `0x04090409`) + `KEYEVENTF_SCANCODE` keeps hotkeys working identically on Cyrillic, CJK, AZERTY, and Dvorak layouts; text uses `KEYEVENTF_UNICODE`. `GetGUIThreadInfo` exposes `has_caret` and `in_menu_mode` on the active window. Both Python and PowerShell enable Per-Monitor DPI Awareness V2 (`SetProcessDpiAwarenessContext(-4)`), with `DWMWA_CLOAKED` filtering and full multi-monitor support.
+- **Click-through live overlay (`overlay.py`)**: A `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE` Win32 window draws cached-GDI red control borders across all monitors, handles `WM_DISPLAYCHANGE`, and stays excluded from screen capture (`WDA_EXCLUDEFROMCAPTURE`).
 
 ## How it compares
 
-| Capability | `windows-desktop-mcp` | OpenAI Skydive | Typical screenshot MCP |
+| Capability | `wdesk` | OpenAI Skydive | Typical screenshot MCP |
 |---|---|---|---|
-| Windows 10 / 11 support | Native (Win32 + UIA + WinRT OCR) | Not yet (macOS only at launch) | Partial / coordinate-only |
-| Client & model lock-in | Any stdio MCP client & any LLM | ChatGPT Pro / Business only | Usually any LLM |
-| Perception path | Cached UIA -> local OCR -> JPEG | Proprietary video stream | Full screenshot every step |
-| Non-Latin keyboard layouts | Hardware scan codes + Unicode | Native | Often breaks on RU/non-US |
+| Windows 10 / 11 support | Native (Win32 + UIA + WinRT OCR) | ChatGPT Desktop only (Pro $100-$500/mo, no MCP/CLI) | Partial / coordinate-only |
+| Client & model lock-in | Any MCP client, CLI agent, & any LLM | ChatGPT Pro / Business only | Usually any LLM |
+| Perception path | Cached UIA (+ delta diffs) -> local OCR -> JPEG | Proprietary cloud video stream (lowest latency) | Full screenshot every step |
+| Zero-mouse native patterns | `invoke_ref` / `set_value_ref` / `toggle_ref` | No | No |
+| Non-Latin keyboard layouts | US-HKL scan codes + Unicode | Native | Often breaks on RU/CJK |
 | On-screen guidance annotations | `desktop_annotate` (box/circle/label) | Built-in | None |
-| Instant human takeover | `Esc` / >65 px mouse abort | `Esc` x2 / mouse takeover | Usually none |
-| Dependencies | Python stdlib + `Pillow` | Proprietary desktop app | PyAutoGUI / Tesseract / Node |
+| Instant human takeover | `RAWINPUT` hardware mouse + `Esc` + `desktop_confirm` | `Esc` x2 / mouse takeover | Usually none |
+| Dependencies | Python stdlib + `Pillow` (1 package) | Proprietary desktop app | PyAutoGUI / Tesseract / Node |
 | License | MIT (free, local) | Proprietary paid subscription | Varies |
 
 ## Architecture

@@ -395,7 +395,52 @@ function Get-WindowText {
     }
 }
 
-Write-Output (@{ ready = $true; version = "5.0"; ocr_ready = $script:OcrReady; ocr_langs = @($script:OcrEngines.Keys) } | ConvertTo-Json -Compress)
+function Invoke-UiaPattern {
+    param(
+        [int]$X,
+        [int]$Y,
+        [string]$Pattern = "invoke",
+        [string]$Value = ""
+    )
+    try {
+        $pt = New-Object System.Windows.Point([double]$X, [double]$Y)
+        $el = [System.Windows.Automation.AutomationElement]::FromPoint($pt)
+        if ($null -eq $el) {
+            return @{ ok = $false; fallback_click = $true; error = "No UIA element at point" }
+        }
+        $elName = try { $el.Current.Name } catch { "" }
+        $patLow = $Pattern.ToLowerInvariant()
+        $patObj = $null
+        if ($patLow -eq "invoke") {
+            if ($el.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$patObj)) {
+                $patObj.Invoke()
+                return @{ ok = $true; pattern = "invoke"; element = $elName }
+            }
+            return @{ ok = $false; fallback_click = $true; element = $elName; error = "InvokePattern unsupported" }
+        } elseif ($patLow -eq "toggle") {
+            if ($el.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$patObj)) {
+                $patObj.Toggle()
+                $state = try { $patObj.Current.ToggleState.ToString() } catch { "" }
+                return @{ ok = $true; pattern = "toggle"; element = $elName; toggle_state = $state }
+            }
+            return @{ ok = $false; fallback_click = $true; element = $elName; error = "TogglePattern unsupported" }
+        } elseif ($patLow -eq "set_value") {
+            if ($el.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$patObj)) {
+                if ($patObj.Current.IsReadOnly) {
+                    return @{ ok = $false; fallback_click = $true; element = $elName; error = "ValuePattern is read-only" }
+                }
+                $patObj.SetValue($Value)
+                return @{ ok = $true; pattern = "set_value"; element = $elName; length = $Value.Length }
+            }
+            return @{ ok = $false; fallback_click = $true; element = $elName; error = "ValuePattern unsupported" }
+        }
+        return @{ ok = $false; fallback_click = $true; error = "Unknown pattern: $Pattern" }
+    } catch {
+        return @{ ok = $false; fallback_click = $true; error = $_.Exception.Message }
+    }
+}
+
+Write-Output (@{ ready = $true; version = "6.0"; ocr_ready = $script:OcrReady; ocr_langs = @($script:OcrEngines.Keys) } | ConvertTo-Json -Compress)
 
 while ($true) {
     $line = [Console]::In.ReadLine()
@@ -413,6 +458,14 @@ while ($true) {
             $filter = if ($req.filter) { [string]$req.filter } else { "" }
             $res = Invoke-WinOcr -ImagePath $imgPath -Lang $lang -Filter $filter
             Write-Output ($res | ConvertTo-Json -Depth 5 -Compress)
+        }
+        elseif ($op -eq "pattern") {
+            $px = if ($null -ne $req.x) { [int]$req.x } else { 0 }
+            $py = if ($null -ne $req.y) { [int]$req.y } else { 0 }
+            $pat = if ($req.pattern) { [string]$req.pattern } else { "invoke" }
+            $pval = if ($null -ne $req.value) { [string]$req.value } else { "" }
+            $res = Invoke-UiaPattern -X $px -Y $py -Pattern $pat -Value $pval
+            Write-Output ($res | ConvertTo-Json -Depth 4 -Compress)
         }
         elseif ($op -eq "text") {
             $maxItems = if ($null -ne $req.max_items) { [int]$req.max_items } else { 250 }

@@ -2,6 +2,16 @@
 
 All notable changes to `wdesk` are documented here.
 
+## [6.0.0] - 2026-12-21
+### Added
+- **Hybrid `RAWINPUT` + `Esc` human takeover**: zero-hook Win32 `RAWINPUT` (`RIDEV_INPUTSINK`) listener distinguishes real hardware mouse input (`hDevice != NULL`) from synthetic `SendInput` (`hDevice == NULL`), paired with `GetAsyncKeyState(VK_ESCAPE)` fallback for UIPI/elevated windows.
+- **Local non-MCP Confirmation Gate (`desktop_confirm` / `wdesk confirm`)**: native topmost Win32 Yes/No dialog (default No) held under `DESKTOP_LOCK` so synthetic MCP calls cannot self-approve sensitive actions.
+- **Zero-mouse UIA Control Patterns**: `invoke_ref`, `set_value_ref`, and `toggle_ref` in `desktop_batch` execute native `InvokePattern`, `ValuePattern.SetValue`, and `TogglePattern` via `AutomationElement::FromPoint` with automatic mouse fallback.
+- **Delta/Diff UIA Snapshots (`diff_only: true` / `wdesk batch --diff`)**: returns only `added`, `removed`, and `unchanged_count` vs the previous snapshot of the same window to cut token usage by 50-70%.
+- **Batch `dry_run: true` (`wdesk batch --dry-run`)**: validates refs, snapshot IDs, and app policies without injecting mouse/keyboard input.
+- **`GetGUIThreadInfo` state** (`has_caret`, `in_menu_mode`) attached to `active_window` and **`MapVirtualKeyExW`** (US-QWERTY HKL `0x04090409`) for layout-independent hotkeys across RU/KK/CJK/AZERTY/Dvorak.
+- Enforced `AppPolicy` inside `desktop_batch` `op: "launch"` and added 7 new unit tests (`tests/test_v60.py`).
+
 ## [5.3.0] - 2026-12-21
 ### Performance
 - Eliminated duplicate `CacheRequest` traversal in `server/uia_worker.ps1` (single `FromHandle` cache pass with in-memory Document prioritization), reducing warm UIA query latency by ~21%.

@@ -205,8 +205,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_batch = sub.add_parser("batch", help="Execute JSON array of desktop_batch actions")
     p_batch.add_argument("actions_json", help="JSON array of action objects")
     p_batch.add_argument("--return-mode", choices=["uia", "ocr", "observe", "screenshot", "none"], default="uia")
+    p_batch.add_argument("--dry-run", action="store_true", help="Validate refs/policy without sending mouse/keyboard input")
+    p_batch.add_argument("--diff", action="store_true", help="Return only added/removed UIA elements vs previous snapshot")
     p_batch.add_argument("--keep-overlay", action="store_true")
     p_batch.add_argument("--out", default="", help="Optional path to save returned screenshot")
+
+    p_conf = sub.add_parser("confirm", help="Show local non-MCP Win32 confirmation dialog (Yes/No)")
+    p_conf.add_argument("message", help="Prompt message for the human")
+    p_conf.add_argument("--title", default="wdesk — Confirm Action")
 
     p_shot = sub.add_parser("screenshot", help="Capture JPEG screenshot")
     p_shot.add_argument("--grid", action="store_true")
@@ -293,7 +299,19 @@ def main(argv: list[str] | None = None) -> int:
         return _call_tool("desktop_annotate", params)
     if args.cmd == "batch":
         actions = json.loads(args.actions_json)
-        return _call_tool("desktop_batch", {"actions": actions, "return_mode": args.return_mode, "keep_overlay": args.keep_overlay}, save_image=args.out)
+        return _call_tool(
+            "desktop_batch",
+            {
+                "actions": actions,
+                "return_mode": args.return_mode,
+                "dry_run": args.dry_run,
+                "diff_only": args.diff,
+                "keep_overlay": args.keep_overlay,
+            },
+            save_image=args.out,
+        )
+    if args.cmd == "confirm":
+        return _call_tool("desktop_confirm", {"title": args.title, "message": args.message})
     if args.cmd == "screenshot":
         return _call_tool("desktop_screenshot", {"grid": args.grid}, save_image=args.out)
     if args.cmd == "overlay":

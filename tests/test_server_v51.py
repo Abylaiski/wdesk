@@ -166,10 +166,11 @@ class DesktopMcpV51Tests(unittest.TestCase):
 
             responses = [json.loads(line) for line in proc.stdout if line.strip()]
             self.assertEqual(len(responses), 5)
-            self.assertEqual(responses[0]["result"]["serverInfo"]["version"], "5.3.0")
+            self.assertEqual(responses[0]["result"]["serverInfo"]["version"], "6.0.0")
             self.assertEqual(responses[1]["result"], {})
             tool_names = [t["name"] for t in responses[2]["result"]["tools"]]
-            self.assertEqual(len(tool_names), 19)
+            self.assertEqual(len(tool_names), 20)
+            self.assertIn("desktop_confirm", tool_names)
             self.assertIn("desktop_annotate", tool_names)
             self.assertIn("desktop_ocr", tool_names)
             self.assertEqual(responses[3]["error"]["code"], -32601)

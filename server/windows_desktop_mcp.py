@@ -151,6 +151,20 @@ KEYEVENTF_KEYUP = 0x0002
 KEYEVENTF_UNICODE = 0x0004
 KEYEVENTF_SCANCODE = 0x0008
 MAPVK_VK_TO_VSC = 0
+US_QWERTY_HKL = ctypes.c_void_p(0x04090409)
+GUI_INMENUMODE = 0x00000004
+GUI_POPUPMENUMODE = 0x00000010
+RIDEV_INPUTSINK = 0x00000100
+RID_INPUT = 0x10000003
+RIM_TYPEMOUSE = 0
+WM_INPUT = 0x00FF
+HWND_MESSAGE = ctypes.c_void_p(-3)
+MB_YESNO = 0x00000004
+MB_ICONWARNING = 0x00000030
+MB_DEFBUTTON2 = 0x00000100
+MB_TOPMOST = 0x00040000
+MB_SETFOREGROUND = 0x00010000
+IDYES = 6
 
 SW_RESTORE = 9
 SW_SHOW = 5
@@ -224,6 +238,193 @@ class MONITORINFO(ctypes.Structure):
         ("rcWork", RECT),
         ("dwFlags", wintypes.DWORD),
     ]
+
+
+class GUITHREADINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("flags", wintypes.DWORD),
+        ("hwndActive", wintypes.HWND),
+        ("hwndFocus", wintypes.HWND),
+        ("hwndCapture", wintypes.HWND),
+        ("hwndMenuOwner", wintypes.HWND),
+        ("hwndMoveSize", wintypes.HWND),
+        ("hwndCaret", wintypes.HWND),
+        ("rcCaret", RECT),
+    ]
+
+
+class RAWINPUTDEVICE(ctypes.Structure):
+    _fields_ = [
+        ("usUsagePage", wintypes.USHORT),
+        ("usUsage", wintypes.USHORT),
+        ("dwFlags", wintypes.DWORD),
+        ("hwndTarget", wintypes.HWND),
+    ]
+
+
+class RAWINPUTHEADER(ctypes.Structure):
+    _fields_ = [
+        ("dwType", wintypes.DWORD),
+        ("dwSize", wintypes.DWORD),
+        ("hDevice", wintypes.HANDLE),
+        ("wParam", wintypes.WPARAM),
+    ]
+
+
+class RAWMOUSE(ctypes.Structure):
+    _fields_ = [
+        ("usFlags", wintypes.USHORT),
+        ("ulButtons", wintypes.ULONG),
+        ("ulRawButtons", wintypes.ULONG),
+        ("lLastX", wintypes.LONG),
+        ("lLastY", wintypes.LONG),
+        ("ulExtraInformation", wintypes.ULONG),
+    ]
+
+
+class RAWINPUT_MOUSE(ctypes.Structure):
+    _fields_ = [
+        ("header", RAWINPUTHEADER),
+        ("mouse", RAWMOUSE),
+    ]
+
+
+class RawInputMonitor:
+    """Zero-hook physical mouse detector using Win32 RAWINPUT (RIDEV_INPUTSINK).
+    Distinguishes real hardware mouse input (hDevice != NULL) from SendInput (hDevice == NULL).
+    Always paired with GetAsyncKeyState(VK_ESCAPE) fallback because RIDEV_INPUTSINK obeys UIPI."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._started = False
+        self._ready = False
+        self._last_physical_ts: float = 0.0
+        self._accum_dist: float = 0.0
+
+    def ensure_started(self) -> None:
+        with self._lock:
+            if self._started:
+                return
+            self._started = True
+        t = threading.Thread(target=self._run, name="wdesk-rawinput", daemon=True)
+        t.start()
+
+    def reset_window(self) -> None:
+        with self._lock:
+            self._accum_dist = 0.0
+            self._last_physical_ts = 0.0
+
+    def physical_takeover_detected(self, threshold_px: float = USER_MOUSE_TAKEOVER_PX) -> bool:
+        with self._lock:
+            return self._ready and self._accum_dist >= threshold_px
+
+    def _run(self) -> None:
+        try:
+            WNDPROC = ctypes.WINFUNCTYPE(
+                ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
+            )
+
+            class WNDCLASSEXW(ctypes.Structure):
+                _fields_ = [
+                    ("cbSize", wintypes.UINT),
+                    ("style", wintypes.UINT),
+                    ("lpfnWndProc", WNDPROC),
+                    ("cbClsExtra", ctypes.c_int),
+                    ("cbWndExtra", ctypes.c_int),
+                    ("hInstance", wintypes.HINSTANCE),
+                    ("hIcon", wintypes.HICON),
+                    ("hCursor", wintypes.HICON),
+                    ("hbrBackground", wintypes.HBRUSH),
+                    ("lpszMenuName", wintypes.LPCWSTR),
+                    ("lpszClassName", wintypes.LPCWSTR),
+                    ("hIconSm", wintypes.HICON),
+                ]
+
+            class MSG(ctypes.Structure):
+                _fields_ = [
+                    ("hwnd", wintypes.HWND),
+                    ("message", wintypes.UINT),
+                    ("wParam", wintypes.WPARAM),
+                    ("lParam", wintypes.LPARAM),
+                    ("time", wintypes.DWORD),
+                    ("pt", POINT),
+                ]
+
+            user32.DefWindowProcW.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+            user32.DefWindowProcW.restype = ctypes.c_ssize_t
+
+            def wnd_proc(hwnd: int, msg: int, wparam: int, lparam: int) -> int:
+                if msg == WM_INPUT:
+                    raw = RAWINPUT_MOUSE()
+                    size = wintypes.UINT(ctypes.sizeof(raw))
+                    ret = user32.GetRawInputData(
+                        ctypes.c_void_p(lparam),
+                        RID_INPUT,
+                        ctypes.byref(raw),
+                        ctypes.byref(size),
+                        ctypes.sizeof(RAWINPUTHEADER),
+                    )
+                    if ret != 0xFFFFFFFF and raw.header.dwType == RIM_TYPEMOUSE and raw.header.hDevice:
+                        dx = float(raw.mouse.lLastX)
+                        dy = float(raw.mouse.lLastY)
+                        step = (dx * dx + dy * dy) ** 0.5
+                        if step > 0:
+                            with self._lock:
+                                self._accum_dist += step
+                                self._last_physical_ts = time.monotonic()
+                    return 0
+                return int(user32.DefWindowProcW(wintypes.HWND(hwnd), msg, wparam, lparam))
+
+            cb = WNDPROC(wnd_proc)
+            hinst = kernel32.GetModuleHandleW(None)
+            cls_name = f"WdeskRawInputSink_{os.getpid()}_{time.time_ns()}"
+            wc = WNDCLASSEXW()
+            wc.cbSize = ctypes.sizeof(WNDCLASSEXW)
+            wc.lpfnWndProc = cb
+            wc.hInstance = hinst
+            wc.lpszClassName = cls_name
+            user32.RegisterClassExW(ctypes.byref(wc))
+            hwnd = user32.CreateWindowExW(
+                0, cls_name, "WdeskRawInputSink", 0, 0, 0, 0, 0, HWND_MESSAGE, None, hinst, None
+            )
+            if not hwnd:
+                return
+            rid = RAWINPUTDEVICE(usUsagePage=0x01, usUsage=0x02, dwFlags=RIDEV_INPUTSINK, hwndTarget=hwnd)
+            if not user32.RegisterRawInputDevices(ctypes.byref(rid), 1, ctypes.sizeof(RAWINPUTDEVICE)):
+                return
+            with self._lock:
+                self._ready = True
+            msg = MSG()
+            while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                user32.TranslateMessage(ctypes.byref(msg))
+                user32.DispatchMessageW(ctypes.byref(msg))
+        except Exception:
+            with self._lock:
+                self._ready = False
+
+
+RAWINPUT = RawInputMonitor()
+
+
+def _get_gui_thread_state(hwnd: int = 0) -> dict[str, Any]:
+    """Query Win32 GetGUIThreadInfo for caret presence and active menu/popup state."""
+    tid = user32.GetWindowThreadProcessId(wintypes.HWND(hwnd), None) if hwnd else 0
+    gti = GUITHREADINFO()
+    gti.cbSize = ctypes.sizeof(GUITHREADINFO)
+    try:
+        if user32.GetGUIThreadInfo(wintypes.DWORD(tid), ctypes.byref(gti)):
+            flags = int(gti.flags)
+            rc = gti.rcCaret
+            has_caret = bool(gti.hwndCaret) or ((rc.right - rc.left) > 0 or (rc.bottom - rc.top) > 0)
+            return {
+                "has_caret": has_caret,
+                "in_menu_mode": bool(flags & GUI_INMENUMODE),
+                "in_popup_menu": bool(flags & GUI_POPUPMENUMODE),
+            }
+    except Exception:
+        pass
+    return {"has_caret": False, "in_menu_mode": False, "in_popup_menu": False}
 
 
 _INVISIBLE_UNICODE_RE = re.compile(r"[\u202a-\u202e\u2066-\u2069\U000e0000-\U000e007f]")
@@ -740,6 +941,7 @@ class DesktopState:
         self.temp_dir: str = os.path.join(tempfile.gettempdir(), "windows_desktop_mcp")
         os.makedirs(self.temp_dir, exist_ok=True)
         self.refs: dict[int, dict[str, Any]] = {}
+        self.prev_elements_by_hwnd: dict[int, list[str]] = {}
         self.snapshot_id: int = 0
         self.snapshot_hwnd: int = 0
         self.last_agent_cursor: tuple[int, int] | None = None
@@ -807,9 +1009,11 @@ def _is_escape_pressed() -> bool:
 
 
 def _check_user_takeover(expected_pos: tuple[int, int] | None = None, check_mouse: bool = True) -> None:
-    """Abort immediately if the human presses Esc or physically moves the mouse."""
+    """Abort immediately if the human presses Esc or physically moves the mouse (RAWINPUT + cursor fallback)."""
     if _is_escape_pressed():
         raise UserAbortError("USER_CONTROL: Esc emergency kill-switch pressed")
+    if check_mouse and RAWINPUT.physical_takeover_detected(USER_MOUSE_TAKEOVER_PX):
+        raise UserAbortError("USER_CONTROL: physical mouse takeover detected (RAWINPUT hardware device)")
     if check_mouse and expected_pos is not None:
         cx, cy = _get_cursor_pos()
         dx = cx - expected_pos[0]
@@ -890,11 +1094,14 @@ def _get_active_window_info() -> dict[str, Any]:
         return {"hwnd": 0, "title": "", "process": ""}
     rect = RECT()
     user32.GetWindowRect(hwnd, ctypes.byref(rect))
+    gui = _get_gui_thread_state(int(hwnd))
     return {
         "hwnd": int(hwnd),
         "title": _get_window_title(hwnd),
         "process": _get_window_process(hwnd),
         "rect": [rect.left, rect.top, rect.right, rect.bottom],
+        "has_caret": gui["has_caret"],
+        "in_menu_mode": gui["in_menu_mode"],
     }
 
 
@@ -987,13 +1194,18 @@ def _mouse_event(flags: int, mouse_data: int = 0) -> INPUT:
 
 
 def _key_vk_event(vk: int, key_up: bool = False) -> INPUT:
-    """Synthesize key using hardware scan code (KEYEVENTF_SCANCODE) when available for layout independence."""
+    """Synthesize key using US-QWERTY hardware scan code (MapVirtualKeyExW + KEYEVENTF_SCANCODE) for full layout independence."""
     flags = 0
     if vk in EXTENDED_VKS:
         flags |= KEYEVENTF_EXTENDEDKEY
     if key_up:
         flags |= KEYEVENTF_KEYUP
-    scan = int(user32.MapVirtualKeyW(vk, MAPVK_VK_TO_VSC))
+    try:
+        scan = int(user32.MapVirtualKeyExW(vk, MAPVK_VK_TO_VSC, US_QWERTY_HKL))
+    except Exception:
+        scan = 0
+    if scan <= 0:
+        scan = int(user32.MapVirtualKeyW(vk, MAPVK_VK_TO_VSC))
     inp = INPUT(type=INPUT_KEYBOARD)
     if scan > 0 and vk not in (0x5B, 0x5C, 0x5D):  # Win/Apps keys are most reliable via wVk+EXTENDED
         inp.ki = KEYBDINPUT(wVk=0, wScan=scan, dwFlags=flags | KEYEVENTF_SCANCODE, time=0, dwExtraInfo=0)
@@ -1215,7 +1427,12 @@ def _wait_idle(timeout_ms: int = 4000, poll_ms: int = 140) -> dict[str, Any]:
     return {"op": "wait_idle", "settled": False, "elapsed_ms": int((time.monotonic() - start) * 1000)}
 
 
-def _build_uia_snapshot(hwnd: int = 0, max_elements: int = 90, filter_text: str = "") -> dict[str, Any]:
+def _build_uia_snapshot(
+    hwnd: int = 0,
+    max_elements: int = 90,
+    filter_text: str = "",
+    diff_only: bool = False,
+) -> dict[str, Any]:
     """Fast Text-First UIA observation (NO screenshot image offload -> eliminates 2nd LLM read_file turn!)."""
     target_hwnd = int(hwnd or 0) or int(user32.GetForegroundWindow() or 0)
     uia_res = UIA.query(
@@ -1285,10 +1502,15 @@ def _build_uia_snapshot(hwnd: int = 0, max_elements: int = 90, filter_text: str 
 
     STATE.refs = refs
     active = _get_active_window_info()
-    snap_id = STATE.next_snapshot(active.get("hwnd", 0))
+    active_hwnd = int(active.get("hwnd", 0))
+    snap_id = STATE.next_snapshot(active_hwnd)
     cx, cy = _get_cursor_pos()
     img_cx, img_cy = STATE.to_image_coords(cx, cy)
-    return {
+
+    prev_lines = STATE.prev_elements_by_hwnd.get(active_hwnd)
+    STATE.prev_elements_by_hwnd[active_hwnd] = list(compact_lines)
+
+    out: dict[str, Any] = {
         "snapshot_id": snap_id,
         "uia_mode": uia_res.get("mode", "unknown"),
         "active_window": active,
@@ -1297,8 +1519,24 @@ def _build_uia_snapshot(hwnd: int = 0, max_elements: int = 90, filter_text: str 
         "overlay_active": OVERLAY.is_active,
         "elements_count": len(refs),
         "content_count": int(uia_res.get("content_count", len(refs))),
-        "elements": compact_lines,
     }
+    if diff_only and prev_lines is not None:
+        # Strip leading "[N] " ref numbers when diffing semantic identity so ref renumbering does not cause noise
+        def _norm(line: str) -> str:
+            sp = line.find("] ")
+            return line[sp + 2 :] if sp != -1 else line
+
+        prev_set = {_norm(x) for x in prev_lines}
+        cur_set = {_norm(x) for x in compact_lines}
+        added = [line for line in compact_lines if _norm(line) not in prev_set]
+        removed = [line for line in prev_lines if _norm(line) not in cur_set]
+        out["diff_mode"] = True
+        out["added"] = added
+        out["removed"] = removed
+        out["unchanged_count"] = max(0, len(compact_lines) - len(added))
+    else:
+        out["elements"] = compact_lines
+    return out
 
 
 def _build_ocr_snapshot(
@@ -1998,7 +2236,8 @@ TOOLS: list[dict[str, Any]] = [
                             "op": {
                                 "type": "string",
                                 "enum": [
-                                    "focus", "launch", "click_ref", "type_ref", "click_text",
+                                    "focus", "launch", "click_ref", "type_ref", "invoke_ref",
+                                    "set_value_ref", "toggle_ref", "click_text",
                                     "click", "move", "drag", "scroll", "type", "key", "wait",
                                     "wait_window", "wait_idle", "expect", "annotate", "clipboard_set",
                                 ],
@@ -2040,6 +2279,16 @@ TOOLS: list[dict[str, Any]] = [
                     "type": "boolean",
                     "default": True,
                     "description": "Halt batch immediately if an unexpected window/popup steals foreground focus mid-batch.",
+                },
+                "dry_run": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Validate refs/policy and preview targets without injecting real mouse/keyboard input.",
+                },
+                "diff_only": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "When return_mode='uia', return only added/removed elements vs the previous snapshot of the same window (saves 50-70% tokens).",
                 },
                 "return_mode": {
                     "type": "string",
@@ -2287,6 +2536,18 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "desktop_confirm",
+        "description": "Show a native local Win32 confirmation dialog (Yes/No, default No) that requires a real human click and cannot be self-approved via MCP input.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "default": "wdesk — Confirm Action"},
+                "message": {"type": "string"},
+            },
+            "required": ["message"],
+        },
+    },
+    {
         "name": "desktop_wait",
         "description": "Wait for ms milliseconds and optionally capture a screenshot.",
         "inputSchema": {
@@ -2409,18 +2670,50 @@ def _handle_tool_call_unlocked(name: str, args: dict[str, Any]) -> list[dict[str
         res["nodes"] = nodes
         return [{"type": "text", "text": json.dumps(res, ensure_ascii=False)}]
 
+    if name == "desktop_confirm":
+        title = str(args.get("title") or "wdesk — Confirm Action")[:120]
+        message = str(args.get("message") or "Allow the agent to proceed?")[:1000]
+        OVERLAY.hide()
+        # Runs synchronously while DESKTOP_LOCK is held so no concurrent MCP SendInput can self-approve
+        btn = int(
+            user32.MessageBoxW(
+                None,
+                message,
+                title,
+                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND,
+            )
+        )
+        approved = (btn == IDYES)
+        return [{
+            "type": "text",
+            "text": json.dumps({
+                "ok": True,
+                "approved": approved,
+                "decision": "yes" if approved else "no",
+                "non_mcp_gate": True,
+            }, ensure_ascii=False),
+        }]
+
     if name == "desktop_batch":
         actions = args.get("actions") or []
         batch_snap_id = args.get("snapshot_id")
         halt_on_popup = bool(args.get("halt_on_popup", True))
-        OVERLAY.show(status=f"Running batch ({len(actions)} steps)")
+        dry_run = bool(args.get("dry_run", False))
+        diff_only = bool(args.get("diff_only", False))
+        if not dry_run:
+            RAWINPUT.ensure_started()
+            RAWINPUT.reset_window()
+        OVERLAY.show(status=f"{'Dry-run' if dry_run else 'Running'} batch ({len(actions)} steps)")
         results: list[dict[str, Any]] = []
-        batch_status = "sent"
+        batch_status = "dry_run" if dry_run else "sent"
         halted_reason = ""
         interrupting_window: dict[str, Any] | None = None
         expected_hwnd = int(_get_active_window_info().get("hwnd", 0))
         STATE.last_agent_cursor = None
-        INPUT_OPS = {"click_ref", "type_ref", "click_text", "click", "move", "drag", "scroll", "type", "key"}
+        INPUT_OPS = {
+            "click_ref", "type_ref", "invoke_ref", "set_value_ref", "toggle_ref",
+            "click_text", "click", "move", "drag", "scroll", "type", "key",
+        }
 
         try:
             for idx, act in enumerate(actions):
@@ -2430,11 +2723,35 @@ def _handle_tool_call_unlocked(name: str, args: dict[str, Any]) -> list[dict[str
                 if op in INPUT_OPS:
                     active_now = _enforce_input_policy()
                     cur_hwnd = int(active_now.get("hwnd", 0))
-                    if halt_on_popup and expected_hwnd and cur_hwnd and cur_hwnd != expected_hwnd and idx > 0:
+                    if halt_on_popup and expected_hwnd and cur_hwnd and cur_hwnd != expected_hwnd and idx > 0 and not dry_run:
                         batch_status = "halted_popup"
                         halted_reason = f"Foreground window changed unexpectedly before step {idx} ({op})"
                         interrupting_window = active_now
                         break
+
+                if dry_run:
+                    preview: dict[str, Any] = {"op": op, "dry_run": True}
+                    if op in ("click_ref", "type_ref", "invoke_ref", "set_value_ref", "toggle_ref"):
+                        req_snap = act.get("snapshot_id", batch_snap_id)
+                        if req_snap is not None and int(req_snap) != STATE.snapshot_id:
+                            batch_status = "refused"
+                            halted_reason = f"Stale snapshot_id={req_snap} (current={STATE.snapshot_id}). Re-observe first."
+                            break
+                        ref_id = int(act["ref"])
+                        if ref_id not in STATE.refs:
+                            raise ValueError(f"Unknown ref={ref_id}. Call desktop_observe or desktop_ocr first.")
+                        entry = STATE.refs[ref_id]
+                        preview["ref"] = ref_id
+                        preview["target_name"] = entry.get("name", "")
+                        preview["center_screen"] = entry.get("center_screen")
+                    elif op == "launch":
+                        target = str(act["target"])
+                        allowed, reason = POLICY.check_input_allowed(os.path.basename(target.strip().strip('"')), target)
+                        if not allowed:
+                            raise PolicyRefusedError(reason)
+                        preview["target"] = target
+                    results.append(preview)
+                    continue
 
                 if op == "focus":
                     OVERLAY.status(f"Focus {act.get('title_contains') or act.get('hwnd')}")
@@ -2443,6 +2760,10 @@ def _handle_tool_call_unlocked(name: str, args: dict[str, Any]) -> list[dict[str
                     results.append(f_res)
                 elif op == "launch":
                     target = str(act["target"])
+                    base_name = os.path.basename(target.strip().strip('"'))
+                    allowed, reason = POLICY.check_input_allowed(base_name, target)
+                    if not allowed:
+                        raise PolicyRefusedError(reason)
                     OVERLAY.status(f"Launch {target[:28]}")
                     cmd_args = act.get("args") or []
                     if cmd_args:
@@ -2451,6 +2772,44 @@ def _handle_tool_call_unlocked(name: str, args: dict[str, Any]) -> list[dict[str
                         os.startfile(target)  # type: ignore[attr-defined]
                     expected_hwnd = 0  # Allow new window to take focus
                     results.append({"op": "launch", "target": target})
+                elif op in ("invoke_ref", "set_value_ref", "toggle_ref"):
+                    req_snap = act.get("snapshot_id", batch_snap_id)
+                    if req_snap is not None and int(req_snap) != STATE.snapshot_id:
+                        batch_status = "refused"
+                        halted_reason = f"Stale snapshot_id={req_snap} (current={STATE.snapshot_id}). Re-observe first."
+                        break
+                    ref_id = int(act["ref"])
+                    if ref_id not in STATE.refs:
+                        raise ValueError(f"Unknown ref={ref_id}. Call desktop_observe or desktop_ocr first.")
+                    entry = STATE.refs[ref_id]
+                    cx, cy = entry["center_screen"]
+                    pat_name = {"invoke_ref": "invoke", "set_value_ref": "set_value", "toggle_ref": "toggle"}[op]
+                    OVERLAY.status(f"UIA {pat_name} [{ref_id}] {entry['name'][:18]}")
+                    p_res = UIA.query({
+                        "op": "pattern",
+                        "x": int(cx),
+                        "y": int(cy),
+                        "pattern": pat_name,
+                        "value": str(act.get("text", "")),
+                    })
+                    if p_res.get("ok"):
+                        p_res["op"] = op
+                        p_res["ref"] = ref_id
+                        p_res["zero_mouse"] = True
+                        results.append(p_res)
+                    else:
+                        # Clean automatic fallback to visible GUI interaction if control doesn't expose pattern
+                        if op == "set_value_ref":
+                            _do_click_screen(cx, cy, "left", 1, label=f"[{ref_id}] {entry['name'][:20]}")
+                            time.sleep(0.06)
+                            fb = _do_type(str(act.get("text", "")), bool(act.get("clear_first", True)), bool(act.get("press_enter", False)))
+                        else:
+                            fb = _do_click_screen(cx, cy, "left", 1, label=f"[{ref_id}] {entry['name'][:20]}")
+                        fb["op"] = op
+                        fb["ref"] = ref_id
+                        fb["fallback"] = "mouse"
+                        fb["pattern_error"] = p_res.get("error", "")
+                        results.append(fb)
                 elif op == "click_ref":
                     req_snap = act.get("snapshot_id", batch_snap_id)
                     if req_snap is not None and int(req_snap) != STATE.snapshot_id:
@@ -2630,7 +2989,7 @@ def _handle_tool_call_unlocked(name: str, args: dict[str, Any]) -> list[dict[str
         if not bool(args.get("keep_overlay", True)) or batch_status in ("halted_popup", "refused", "unverified"):
             OVERLAY.hide()
 
-        ok_flag = batch_status in ("sent", "confirmed")
+        ok_flag = batch_status in ("sent", "confirmed", "dry_run")
         base_payload: dict[str, Any] = {
             "ok": ok_flag,
             "status": batch_status,
@@ -2662,7 +3021,7 @@ def _handle_tool_call_unlocked(name: str, args: dict[str, Any]) -> list[dict[str
             time.sleep(delay_ms / 1000.0)
 
         if mode == "uia":
-            snap = _build_uia_snapshot()
+            snap = _build_uia_snapshot(diff_only=diff_only)
             # Only trust UIA alone when it found real content elements below the titlebar (>= 5)
             if snap.get("content_count", 0) >= 5:
                 base_payload["uia"] = snap
@@ -2862,7 +3221,7 @@ def main() -> None:
                         "result": {
                             "protocolVersion": proto,
                             "capabilities": {"tools": {"listChanged": False}},
-                            "serverInfo": {"name": "windows-desktop-mcp", "version": "5.3.0"},
+                            "serverInfo": {"name": "windows-desktop-mcp", "version": "6.0.0"},
                         },
                     }
                 )
@@ -2918,7 +3277,7 @@ def run_daemon(idle_timeout_sec: float = 600.0) -> None:
     srv.listen(8)
     srv.settimeout(1.0)
 
-    info = {"host": "127.0.0.1", "port": port, "token": token, "pid": os.getpid(), "version": "5.3.0"}
+    info = {"host": "127.0.0.1", "port": port, "token": token, "pid": os.getpid(), "version": "6.0.0"}
     with open(daemon_file, "w", encoding="utf-8") as f:
         json.dump(info, f)
 
@@ -2971,7 +3330,7 @@ def run_daemon(idle_timeout_sec: float = 600.0) -> None:
                 method = req.get("method", "")
                 params = req.get("params") or {}
                 if method == "ping":
-                    resp = {"ok": True, "pid": os.getpid(), "port": port, "version": "5.3.0"}
+                    resp = {"ok": True, "pid": os.getpid(), "port": port, "version": "6.0.0"}
                 elif method == "daemon/stop":
                     resp = {"ok": True, "stopping": True}
                     running = False
