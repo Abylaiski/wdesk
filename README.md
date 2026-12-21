@@ -147,11 +147,14 @@ Or add manually:
 }
 ```
 
-## Tools (19)
+## Tools (20 total; 6 in `lean` profile)
+
+Set `WINDOWS_DESKTOP_MCP_PROFILE=lean` (default in `install.ps1`) to expose only the 6 core tools (`desktop_batch`, `desktop_observe`, `desktop_annotate`, `desktop_confirm`, `desktop_list_windows`, `desktop_overlay`), cutting MCP schema overhead by >50% while retaining all operations inside `desktop_batch` and the `wdesk` CLI.
 
 | Tool | Purpose |
 |---|---|
-| `desktop_batch` | Multi-step execution (`focus`, `launch`, `click_ref`, `type_ref`, `click_text`, `click`, `move`, `drag`, `scroll`, `type`, `key`, `wait`, `wait_window`, `wait_idle`, `expect`, `annotate`, `clipboard_set`) with `snapshot_id`, `halt_on_popup`, and `USER_CONTROL` abort. Defaults to `return_mode="uia"` (auto-cascades UIA -> OCR -> screenshot). |
+| `desktop_batch` | Multi-step execution (`focus`, `launch`, `click_ref`, `type_ref`, `invoke_ref`, `set_value_ref`, `toggle_ref`, `click_text`, `click`, `move`, `drag`, `scroll`, `type`, `key`, `wait`, `wait_window`, `wait_idle`, `expect`, `annotate`, `clipboard_set`) with `snapshot_id`, `diff_only`, `dry_run`, `halt_on_popup`, and `RAWINPUT` + `Esc` abort. Defaults to `return_mode="uia"` (auto-cascades UIA -> OCR -> screenshot). |
+| `desktop_confirm` | Show a local topmost Win32 Yes/No dialog (default No) while holding `DESKTOP_LOCK` so synthetic MCP calls cannot self-approve sensitive actions. |
 | `desktop_annotate` | Draw click-through highlight boxes, circles, and floating captions directly on screen by `ref`, `text` (UIA -> OCR), `rect`, or `(x, y)`, or `action="clear"`. |
 | `desktop_ocr` | Run local `Windows.Media.Ocr` on the active window or region and return clickable `[1..N]` text refs + `snapshot_id`. |
 | `desktop_observe` | Capture a Set-of-Mark screenshot with `[1..N]` UIA/OCR tags and return the element index. |
