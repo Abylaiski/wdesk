@@ -63,6 +63,7 @@ WDA_EXCLUDEFROMCAPTURE = 0x00000011
 WM_DESTROY = 0x0002
 WM_PAINT = 0x000F
 WM_CLOSE = 0x0010
+WM_DISPLAYCHANGE = 0x007E
 WM_TIMER = 0x0113
 
 DT_CENTER = 0x00000001
@@ -128,6 +129,13 @@ user32.PostMessageW.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, w
 user32.PostMessageW.restype = wintypes.BOOL
 user32.InvalidateRect.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.RECT), wintypes.BOOL)
 user32.InvalidateRect.restype = wintypes.BOOL
+user32.MoveWindow.argtypes = (wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.BOOL)
+user32.MoveWindow.restype = wintypes.BOOL
+MONITORENUMPROC = ctypes.WINFUNCTYPE(
+    wintypes.BOOL, wintypes.HMONITOR, wintypes.HDC, ctypes.POINTER(wintypes.RECT), wintypes.LPARAM
+)
+user32.EnumDisplayMonitors.argtypes = (wintypes.HDC, ctypes.POINTER(wintypes.RECT), MONITORENUMPROC, wintypes.LPARAM)
+user32.EnumDisplayMonitors.restype = wintypes.BOOL
 user32.SetLayeredWindowAttributes.argtypes = (wintypes.HWND, wintypes.COLORREF, wintypes.BYTE, wintypes.DWORD)
 user32.SetLayeredWindowAttributes.restype = wintypes.BOOL
 user32.SetWindowDisplayAffinity.argtypes = (wintypes.HWND, wintypes.DWORD)
@@ -179,6 +187,31 @@ ANNOTATION_COLORS: dict[str, tuple[int, int]] = {
 }
 
 
+def _get_display_geometry() -> tuple[int, int, int, int, int, int, list[tuple[int, int, int, int]]]:
+    pw = int(user32.GetSystemMetrics(0)) or 1920
+    ph = int(user32.GetSystemMetrics(1)) or 1080
+    vx = int(user32.GetSystemMetrics(76))  # SM_XVIRTUALSCREEN
+    vy = int(user32.GetSystemMetrics(77))  # SM_YVIRTUALSCREEN
+    vw = int(user32.GetSystemMetrics(78)) or pw  # SM_CXVIRTUALSCREEN
+    vh = int(user32.GetSystemMetrics(79)) or ph  # SM_CYVIRTUALSCREEN
+    monitors: list[tuple[int, int, int, int]] = []
+
+    @MONITORENUMPROC
+    def _cb(_hmon: int, _hdc: int, lprect: Any, _lparam: int) -> bool:
+        r = lprect.contents
+        if (r.right - r.left) > 0 and (r.bottom - r.top) > 0:
+            monitors.append((int(r.left), int(r.top), int(r.right), int(r.bottom)))
+        return True
+
+    try:
+        user32.EnumDisplayMonitors(None, None, _cb, 0)
+    except Exception:
+        pass
+    if not monitors:
+        monitors = [(0, 0, pw, ph)]
+    return pw, ph, vx, vy, vw, vh, monitors
+
+
 def main() -> None:
     if hasattr(sys.stdin, "reconfigure"):
         try:
@@ -192,12 +225,7 @@ def main() -> None:
     parser.add_argument("--no-border", action="store_true")
     args = parser.parse_args()
 
-    pw = int(user32.GetSystemMetrics(0)) or 1920
-    ph = int(user32.GetSystemMetrics(1)) or 1080
-    vx = int(user32.GetSystemMetrics(76))  # SM_XVIRTUALSCREEN
-    vy = int(user32.GetSystemMetrics(77))  # SM_YVIRTUALSCREEN
-    vw = int(user32.GetSystemMetrics(78)) or pw  # SM_CXVIRTUALSCREEN
-    vh = int(user32.GetSystemMetrics(79)) or ph  # SM_CYVIRTUALSCREEN
+    pw, ph, vx, vy, vw, vh, monitors = _get_display_geometry()
     border = max(2, args.border)
 
     key_color = _rgb(1, 1, 1)
@@ -206,6 +234,13 @@ def main() -> None:
     badge_bg = _rgb(205, 24, 24)
     pulse_color = _rgb(255, 65, 65)
     white = _rgb(255, 255, 255)
+
+    # Cache static GDI resources once instead of recreating on every WM_PAINT
+    bg_brush = gdi32.CreateSolidBrush(key_color)
+    outer_brush = gdi32.CreateSolidBrush(red_outer)
+    inner_brush = gdi32.CreateSolidBrush(red_inner)
+    badge_brush = gdi32.CreateSolidBrush(badge_bg)
+    font = gdi32.CreateFontW(-15, 0, 0, 0, 700, 0, 0, 0, 0, 0, 0, 5, 0, "Segoe UI")
 
     lock = threading.Lock()
     state: dict[str, object] = {
@@ -217,6 +252,13 @@ def main() -> None:
     }
 
     def wnd_proc(hwnd: int, msg: int, wparam: int, lparam: int) -> int:
+        nonlocal pw, ph, vx, vy, vw, vh, monitors
+        if msg == WM_DISPLAYCHANGE:
+            pw, ph, vx, vy, vw, vh, monitors = _get_display_geometry()
+            user32.MoveWindow(hwnd, vx, vy, vw, vh, True)
+            user32.InvalidateRect(hwnd, None, False)
+            return 0
+
         if msg == WM_PAINT:
             ps = PAINTSTRUCT()
             hdc = user32.BeginPaint(hwnd, ctypes.byref(ps))
@@ -230,112 +272,101 @@ def main() -> None:
                     annotations = [a for a in state["annotations"] if float(a["expires_at"]) > now]  # type: ignore[index]
                     state["annotations"] = annotations
 
-                bg_brush = gdi32.CreateSolidBrush(key_color)
-                outer_brush = gdi32.CreateSolidBrush(red_outer)
-                inner_brush = gdi32.CreateSolidBrush(red_inner)
-                badge_brush = gdi32.CreateSolidBrush(badge_bg)
-                font = gdi32.CreateFontW(-15, 0, 0, 0, 700, 0, 0, 0, 0, 0, 0, 5, 0, "Segoe UI")
-                try:
-                    full = wintypes.RECT(0, 0, vw, vh)
-                    user32.FillRect(hdc, ctypes.byref(full), bg_brush)
+                full = wintypes.RECT(0, 0, vw, vh)
+                user32.FillRect(hdc, ctypes.byref(full), bg_brush)
 
-                    if show_border:
-                        # Outer red frame around primary monitor (translated into virtual-desktop window coords)
-                        ox, oy = -vx, -vy
+                if show_border:
+                    inner_t = 2
+                    for ml, mt, mr, mb in monitors:
+                        ox, oy = ml - vx, mt - vy
+                        mw, mh = mr - ml, mb - mt
                         for r in (
-                            wintypes.RECT(ox, oy, ox + pw, oy + border),
-                            wintypes.RECT(ox, oy + ph - border, ox + pw, oy + ph),
-                            wintypes.RECT(ox, oy, ox + border, oy + ph),
-                            wintypes.RECT(ox + pw - border, oy, ox + pw, oy + ph),
+                            wintypes.RECT(ox, oy, ox + mw, oy + border),
+                            wintypes.RECT(ox, oy + mh - border, ox + mw, oy + mh),
+                            wintypes.RECT(ox, oy, ox + border, oy + mh),
+                            wintypes.RECT(ox + mw - border, oy, ox + mw, oy + mh),
                         ):
                             user32.FillRect(hdc, ctypes.byref(r), outer_brush)
 
-                        # Bright inner 2px accent
-                        inner_t = 2
                         for r in (
-                            wintypes.RECT(ox + border, oy + border, ox + pw - border, oy + border + inner_t),
-                            wintypes.RECT(ox + border, oy + ph - border - inner_t, ox + pw - border, oy + ph - border),
-                            wintypes.RECT(ox + border, oy + border, ox + border + inner_t, oy + ph - border),
-                            wintypes.RECT(ox + pw - border - inner_t, oy + border, ox + pw - border, oy + ph - border),
+                            wintypes.RECT(ox + border, oy + border, ox + mw - border, oy + border + inner_t),
+                            wintypes.RECT(ox + border, oy + mh - border - inner_t, ox + mw - border, oy + mh - border),
+                            wintypes.RECT(ox + border, oy + border, ox + border + inner_t, oy + mh - border),
+                            wintypes.RECT(ox + mw - border - inner_t, oy + border, ox + mw - border, oy + mh - border),
                         ):
                             user32.FillRect(hdc, ctypes.byref(r), inner_brush)
 
-                        # Dynamic top-center status pill on primary monitor
-                        pill_w = max(220, min(520, len(label) * 9 + 40))
-                        pill_h = 26
-                        px = ox + (pw - pill_w) // 2
-                        pill = wintypes.RECT(px, oy + border, px + pill_w, oy + border + pill_h)
-                        user32.FillRect(hdc, ctypes.byref(pill), badge_brush)
+                    # Dynamic top-center status pill on primary monitor
+                    pox, poy = -vx, -vy
+                    pill_w = max(220, min(520, len(label) * 9 + 40))
+                    pill_h = 26
+                    px = pox + (pw - pill_w) // 2
+                    pill = wintypes.RECT(px, poy + border, px + pill_w, poy + border + pill_h)
+                    user32.FillRect(hdc, ctypes.byref(pill), badge_brush)
 
-                        old_font = gdi32.SelectObject(hdc, font)
-                        gdi32.SetBkMode(hdc, TRANSPARENT_BK)
-                        gdi32.SetTextColor(hdc, white)
-                        user32.DrawTextW(hdc, label, -1, ctypes.byref(pill), DT_CENTER | DT_VCENTER | DT_SINGLELINE)
-                        gdi32.SelectObject(hdc, old_font)
+                    old_font = gdi32.SelectObject(hdc, font)
+                    gdi32.SetBkMode(hdc, TRANSPARENT_BK)
+                    gdi32.SetTextColor(hdc, white)
+                    user32.DrawTextW(hdc, label, -1, ctypes.byref(pill), DT_CENTER | DT_VCENTER | DT_SINGLELINE)
+                    gdi32.SelectObject(hdc, old_font)
 
-                    # On-screen visual annotations (highlight boxes / circles + callout labels across all monitors)
-                    if annotations:
-                        null_brush = gdi32.GetStockObject(NULL_BRUSH)
-                        old_font = gdi32.SelectObject(hdc, font)
-                        gdi32.SetBkMode(hdc, TRANSPARENT_BK)
-                        gdi32.SetTextColor(hdc, white)
-                        for ann in annotations:
-                            stroke_col, fill_col = ANNOTATION_COLORS.get(str(ann["color"]), ANNOTATION_COLORS["amber"])
-                            pen = gdi32.CreatePen(PS_SOLID, 4, stroke_col)
-                            old_b = gdi32.SelectObject(hdc, null_brush)
-                            old_p = gdi32.SelectObject(hdc, pen)
-                            kind = ann["kind"]
-                            coords = ann["coords"]
-                            if kind == "rect":
-                                x1, y1, x2, y2 = coords[0] - vx, coords[1] - vy, coords[2] - vx, coords[3] - vy
-                                gdi32.Rectangle(hdc, x1, y1, x2, y2)
-                                anchor_x, anchor_y, bottom_y = x1, y1, y2
-                            else:
-                                cx, cy, rad = coords[0] - vx, coords[1] - vy, coords[2]
-                                gdi32.Ellipse(hdc, cx - rad, cy - rad, cx + rad, cy + rad)
-                                anchor_x, anchor_y, bottom_y = cx - rad, cy - rad, cy + rad
-                            gdi32.SelectObject(hdc, old_p)
-                            gdi32.SelectObject(hdc, old_b)
-                            gdi32.DeleteObject(pen)
-
-                            cap = str(ann.get("label") or "").strip()
-                            if cap:
-                                cap_w = max(90, min(460, len(cap) * 9 + 24))
-                                cap_h = 26
-                                lx = max(border + 4, min(vw - cap_w - border - 4, anchor_x))
-                                ly = anchor_y - cap_h - 6
-                                if ly < border + 4:
-                                    ly = bottom_y + 6
-                                ly = max(border + 4, min(vh - cap_h - border - 4, ly))
-                                cap_rect = wintypes.RECT(lx, ly, lx + cap_w, ly + cap_h)
-                                cap_brush = gdi32.CreateSolidBrush(fill_col)
-                                try:
-                                    user32.FillRect(hdc, ctypes.byref(cap_rect), cap_brush)
-                                    user32.DrawTextW(hdc, cap, -1, ctypes.byref(cap_rect), DT_CENTER | DT_VCENTER | DT_SINGLELINE)
-                                finally:
-                                    gdi32.DeleteObject(cap_brush)
-                        gdi32.SelectObject(hdc, old_font)
-
-                    # Click pulse rings (virtual-desktop aware)
-                    if pulses:
-                        null_brush = gdi32.GetStockObject(NULL_BRUSH)
+                # On-screen visual annotations (highlight boxes / circles + callout labels across all monitors)
+                if annotations:
+                    null_brush = gdi32.GetStockObject(NULL_BRUSH)
+                    old_font = gdi32.SelectObject(hdc, font)
+                    gdi32.SetBkMode(hdc, TRANSPARENT_BK)
+                    gdi32.SetTextColor(hdc, white)
+                    for ann in annotations:
+                        stroke_col, fill_col = ANNOTATION_COLORS.get(str(ann["color"]), ANNOTATION_COLORS["amber"])
+                        pen = gdi32.CreatePen(PS_SOLID, 4, stroke_col)
                         old_b = gdi32.SelectObject(hdc, null_brush)
-                        for cx, cy, ts in pulses:
-                            age = now - ts
-                            radius = int(10 + age * 48)
-                            lcx, lcy = cx - vx, cy - vy
-                            pen = gdi32.CreatePen(PS_SOLID, 3, pulse_color)
-                            old_p = gdi32.SelectObject(hdc, pen)
-                            gdi32.Ellipse(hdc, lcx - radius, lcy - radius, lcx + radius, lcy + radius)
-                            gdi32.SelectObject(hdc, old_p)
-                            gdi32.DeleteObject(pen)
+                        old_p = gdi32.SelectObject(hdc, pen)
+                        kind = ann["kind"]
+                        coords = ann["coords"]
+                        if kind == "rect":
+                            x1, y1, x2, y2 = coords[0] - vx, coords[1] - vy, coords[2] - vx, coords[3] - vy
+                            gdi32.Rectangle(hdc, x1, y1, x2, y2)
+                            anchor_x, anchor_y, bottom_y = x1, y1, y2
+                        else:
+                            cx, cy, rad = coords[0] - vx, coords[1] - vy, coords[2]
+                            gdi32.Ellipse(hdc, cx - rad, cy - rad, cx + rad, cy + rad)
+                            anchor_x, anchor_y, bottom_y = cx - rad, cy - rad, cy + rad
+                        gdi32.SelectObject(hdc, old_p)
                         gdi32.SelectObject(hdc, old_b)
-                finally:
-                    gdi32.DeleteObject(bg_brush)
-                    gdi32.DeleteObject(outer_brush)
-                    gdi32.DeleteObject(inner_brush)
-                    gdi32.DeleteObject(badge_brush)
-                    gdi32.DeleteObject(font)
+                        gdi32.DeleteObject(pen)
+
+                        cap = str(ann.get("label") or "").strip()
+                        if cap:
+                            cap_w = max(90, min(460, len(cap) * 9 + 24))
+                            cap_h = 26
+                            lx = max(border + 4, min(vw - cap_w - border - 4, anchor_x))
+                            ly = anchor_y - cap_h - 6
+                            if ly < border + 4:
+                                ly = bottom_y + 6
+                            ly = max(border + 4, min(vh - cap_h - border - 4, ly))
+                            cap_rect = wintypes.RECT(lx, ly, lx + cap_w, ly + cap_h)
+                            cap_brush = gdi32.CreateSolidBrush(fill_col)
+                            try:
+                                user32.FillRect(hdc, ctypes.byref(cap_rect), cap_brush)
+                                user32.DrawTextW(hdc, cap, -1, ctypes.byref(cap_rect), DT_CENTER | DT_VCENTER | DT_SINGLELINE)
+                            finally:
+                                gdi32.DeleteObject(cap_brush)
+                    gdi32.SelectObject(hdc, old_font)
+
+                # Click pulse rings (virtual-desktop aware)
+                if pulses:
+                    null_brush = gdi32.GetStockObject(NULL_BRUSH)
+                    old_b = gdi32.SelectObject(hdc, null_brush)
+                    for cx, cy, ts in pulses:
+                        age = now - ts
+                        radius = int(10 + age * 48)
+                        lcx, lcy = cx - vx, cy - vy
+                        pen = gdi32.CreatePen(PS_SOLID, 3, pulse_color)
+                        old_p = gdi32.SelectObject(hdc, pen)
+                        gdi32.Ellipse(hdc, lcx - radius, lcy - radius, lcx + radius, lcy + radius)
+                        gdi32.SelectObject(hdc, old_p)
+                        gdi32.DeleteObject(pen)
+                    gdi32.SelectObject(hdc, old_b)
             finally:
                 user32.EndPaint(hwnd, ctypes.byref(ps))
             return 0
@@ -356,6 +387,11 @@ def main() -> None:
             return 0
 
         if msg == WM_DESTROY:
+            for obj in (bg_brush, outer_brush, inner_brush, badge_brush, font):
+                try:
+                    gdi32.DeleteObject(obj)
+                except Exception:
+                    pass
             user32.PostQuitMessage(0)
             return 0
         return user32.DefWindowProcW(hwnd, msg, wparam, lparam)

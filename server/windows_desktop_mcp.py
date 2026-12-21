@@ -16,9 +16,11 @@ import atexit
 import base64
 import ctypes
 from ctypes import wintypes
+import hmac
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -113,8 +115,17 @@ DESKTOP_LOCK = threading.Lock()
 user32 = ctypes.windll.user32
 gdi32 = ctypes.windll.gdi32
 kernel32 = ctypes.windll.kernel32
+try:
+    dwmapi = ctypes.windll.dwmapi
+except Exception:
+    dwmapi = None
 SRCCOPY = 0x00CC0020
 DIB_RGB_COLORS = 0
+DWMWA_CLOAKED = 14
+MONITOR_DEFAULTTONEAREST = 2
+WM_GETOBJECT = 0x003D
+OBJID_CLIENT = -4
+SMTO_ABORTIFHUNG = 0x0002
 ULONG_PTR = ctypes.c_uint64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_uint32
 
 INPUT_MOUSE = 0
@@ -204,6 +215,112 @@ class RECT(ctypes.Structure):
         ("right", wintypes.LONG),
         ("bottom", wintypes.LONG),
     ]
+
+
+class MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("rcMonitor", RECT),
+        ("rcWork", RECT),
+        ("dwFlags", wintypes.DWORD),
+    ]
+
+
+_INVISIBLE_UNICODE_RE = re.compile(r"[\u202a-\u202e\u2066-\u2069\U000e0000-\U000e007f]")
+
+
+def _sanitize_screen_text(text: str) -> str:
+    if not text:
+        return ""
+    return _INVISIBLE_UNICODE_RE.sub("", str(text))
+
+
+def _get_daemon_file_path() -> str:
+    local_app = os.environ.get("LOCALAPPDATA", "")
+    if local_app:
+        d = os.path.join(local_app, "wdesk")
+        try:
+            os.makedirs(d, exist_ok=True)
+            return os.path.join(d, "daemon.json")
+        except Exception:
+            pass
+    return os.path.join(STATE.temp_dir, "daemon.json")
+
+
+def _get_virtual_desktop_rect() -> tuple[int, int, int, int]:
+    vx = int(user32.GetSystemMetrics(76))
+    vy = int(user32.GetSystemMetrics(77))
+    vw = int(user32.GetSystemMetrics(78)) or int(user32.GetSystemMetrics(0)) or 1920
+    vh = int(user32.GetSystemMetrics(79)) or int(user32.GetSystemMetrics(1)) or 1080
+    return vx, vy, vx + vw, vy + vh
+
+
+def _get_monitor_rect_for_hwnd(hwnd: int = 0) -> tuple[int, int, int, int]:
+    """Return (origin_x, origin_y, width, height) of the monitor hosting hwnd (or primary)."""
+    target = int(hwnd or 0) or int(user32.GetForegroundWindow() or 0)
+    if target:
+        try:
+            hmon = user32.MonitorFromWindow(wintypes.HWND(target), MONITOR_DEFAULTTONEAREST)
+            if hmon:
+                mi = MONITORINFO()
+                mi.cbSize = ctypes.sizeof(MONITORINFO)
+                if user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                    r = mi.rcMonitor
+                    w = int(r.right - r.left)
+                    h = int(r.bottom - r.top)
+                    if w > 0 and h > 0:
+                        return int(r.left), int(r.top), w, h
+        except Exception:
+            pass
+    sw = int(user32.GetSystemMetrics(0)) or 1920
+    sh = int(user32.GetSystemMetrics(1)) or 1080
+    return 0, 0, sw, sh
+
+
+def _is_window_cloaked(hwnd: int) -> bool:
+    if dwmapi is None or not hwnd:
+        return False
+    try:
+        cloaked = wintypes.DWORD(0)
+        hr = dwmapi.DwmGetWindowAttribute(
+            wintypes.HWND(hwnd),
+            wintypes.DWORD(DWMWA_CLOAKED),
+            ctypes.byref(cloaked),
+            ctypes.sizeof(cloaked),
+        )
+        return hr == 0 and int(cloaked.value) != 0
+    except Exception:
+        return False
+
+
+def _wake_chromium_uia(hwnd: int) -> None:
+    """Send non-blocking WM_GETOBJECT to wake lazy Electron/Chromium UIA trees."""
+    if not hwnd:
+        return
+    try:
+        res = ULONG_PTR(0)
+        user32.SendMessageTimeoutW(
+            wintypes.HWND(hwnd),
+            WM_GETOBJECT,
+            0,
+            OBJID_CLIENT,
+            SMTO_ABORTIFHUNG,
+            150,
+            ctypes.byref(res),
+        )
+        child = user32.FindWindowExW(wintypes.HWND(hwnd), None, "Chrome_RenderWidgetHostHWND", None)
+        if child:
+            user32.SendMessageTimeoutW(
+                wintypes.HWND(child),
+                WM_GETOBJECT,
+                0,
+                OBJID_CLIENT,
+                SMTO_ABORTIFHUNG,
+                150,
+                ctypes.byref(res),
+            )
+    except Exception:
+        pass
 
 
 class BITMAPINFOHEADER(ctypes.Structure):
@@ -539,8 +656,9 @@ class OcrWorkerClient:
 
     def recognize(self, image_path: str, origin_x: int = 0, origin_y: int = 0, filter_text: str = "", max_items: int = 90) -> dict[str, Any]:
         with self._lock:
-            if not self._ensure_started():
-                # Fallback: run OCR inside the already-running UIA worker (zero extra process!)
+            use_separate = os.environ.get("WINDOWS_DESKTOP_SEPARATE_OCR_WORKER", "") == "1"
+            if not use_separate or not self._ensure_started():
+                # Default: run OCR inside the already-running UIA worker (saves ~50 MB RAM, zero extra PowerShell process)
                 res = UIA.query({"op": "ocr", "image_path": image_path, "lang": "auto", "filter": str(filter_text or "")})
                 lines = res.get("lines") or []
                 if isinstance(lines, dict):
@@ -551,11 +669,12 @@ class OcrWorkerClient:
                     c = item.get("center")
                     if isinstance(r, list) and len(r) == 4 and isinstance(c, list) and len(c) == 2:
                         shifted.append({
-                            "text": item.get("text", ""),
+                            "text": _sanitize_screen_text(item.get("text", "")),
                             "rect": [int(r[0]) + origin_x, int(r[1]) + origin_y, int(r[2]) + origin_x, int(r[3]) + origin_y],
                             "center": [int(c[0]) + origin_x, int(c[1]) + origin_y],
                         })
-                return {"ok": bool(res.get("ok", False)), "lang": res.get("lang", ""), "count": len(shifted), "lines": shifted, "error": res.get("error", "")}
+                self.lang = str(res.get("lang", "") or self.lang)
+                return {"ok": bool(res.get("ok", False)), "lang": self.lang, "count": len(shifted), "lines": shifted, "error": res.get("error", "")}
             assert self._proc is not None and self._proc.stdin is not None and self._proc.stdout is not None
             try:
                 payload = {
@@ -624,6 +743,7 @@ class DesktopState:
         self.snapshot_id: int = 0
         self.snapshot_hwnd: int = 0
         self.last_agent_cursor: tuple[int, int] | None = None
+        self.last_send_input_blocked: bool = False
 
     def next_snapshot(self, hwnd: int = 0) -> int:
         self.snapshot_id += 1
@@ -786,6 +906,8 @@ def _list_windows(include_untitled: bool = False) -> list[dict[str, Any]]:
     def enum_cb(hwnd: int, _lparam: int) -> bool:
         if not user32.IsWindowVisible(hwnd):
             return True
+        if _is_window_cloaked(hwnd):
+            return True
         title = _get_window_title(hwnd)
         if not title and not include_untitled:
             return True
@@ -848,11 +970,13 @@ def _focus_window(hwnd: int | None = None, title_contains: str | None = None) ->
     }
 
 
-def _send_inputs(inputs: list[INPUT]) -> None:
+def _send_inputs(inputs: list[INPUT]) -> int:
     if not inputs:
-        return
+        return 0
     arr = (INPUT * len(inputs))(*inputs)
-    user32.SendInput(len(inputs), arr, ctypes.sizeof(INPUT))
+    sent = int(user32.SendInput(len(inputs), arr, ctypes.sizeof(INPUT)))
+    STATE.last_send_input_blocked = (sent == 0)
+    return sent
 
 
 def _mouse_event(flags: int, mouse_data: int = 0) -> INPUT:
@@ -1004,7 +1128,10 @@ def _do_click_screen(sx: int, sy: int, button: str = "left", clicks: int = 1, la
         if after_patch is not None and len(after_patch) == len(before_patch):
             diff = sum(abs(a - b) for a, b in zip(before_patch, after_patch)) / float(len(before_patch))
             changed = diff > 2.2
-    return {"op": "click", "screen_pos": [sx, sy], "button": btn, "clicks": clicks, "changed": changed}
+    res: dict[str, Any] = {"op": "click", "screen_pos": [sx, sy], "button": btn, "clicks": clicks, "changed": changed}
+    if STATE.last_send_input_blocked:
+        res["blocked_by_uipi"] = True
+    return res
 
 
 def _do_click(x: float, y: float, button: str = "left", clicks: int = 1, coord_space: str = "image") -> dict[str, Any]:
@@ -1066,7 +1193,12 @@ def _wait_idle(timeout_ms: int = 4000, poll_ms: int = 140) -> dict[str, Any]:
     while time.monotonic() < deadline:
         _check_user_takeover(None, check_mouse=False)
         try:
-            thumb = ImageGrab.grab(all_screens=False).convert("L").resize((240, 135), Image.Resampling.BILINEAR)
+            mx, my, mw, mh = _get_monitor_rect_for_hwnd(0)
+            thumb = (
+                ImageGrab.grab(bbox=(mx, my, mx + mw, my + mh), all_screens=True)
+                .convert("L")
+                .resize((240, 135), Image.Resampling.BILINEAR)
+            )
             cur_bytes = thumb.tobytes()
             if prev_bytes is not None:
                 diff = sum(abs(a - b) for a, b in zip(prev_bytes, cur_bytes)) / float(len(cur_bytes))
@@ -1085,6 +1217,7 @@ def _wait_idle(timeout_ms: int = 4000, poll_ms: int = 140) -> dict[str, Any]:
 
 def _build_uia_snapshot(hwnd: int = 0, max_elements: int = 90, filter_text: str = "") -> dict[str, Any]:
     """Fast Text-First UIA observation (NO screenshot image offload -> eliminates 2nd LLM read_file turn!)."""
+    target_hwnd = int(hwnd or 0) or int(user32.GetForegroundWindow() or 0)
     uia_res = UIA.query(
         {
             "op": "tree",
@@ -1095,16 +1228,29 @@ def _build_uia_snapshot(hwnd: int = 0, max_elements: int = 90, filter_text: str 
             "interactive_only": True,
         }
     )
+    if int(uia_res.get("content_count", 0)) < 5 and target_hwnd:
+        _wake_chromium_uia(target_hwnd)
+        uia_retry = UIA.query(
+            {
+                "op": "tree",
+                "hwnd": int(hwnd),
+                "filter": str(filter_text or ""),
+                "max_nodes": max(1, min(150, int(max_elements))),
+                "max_depth": 10,
+                "interactive_only": True,
+            }
+        )
+        if int(uia_retry.get("content_count", 0)) > int(uia_res.get("content_count", 0)):
+            uia_res = uia_retry
     raw_nodes = uia_res.get("nodes") or []
     if isinstance(raw_nodes, dict):
         raw_nodes = [raw_nodes]
 
-    sw = int(user32.GetSystemMetrics(0)) or 1920
-    sh = int(user32.GetSystemMetrics(1)) or 1080
-    STATE.origin_x, STATE.origin_y = 0, 0
-    STATE.screen_w, STATE.screen_h = sw, sh
-    STATE.img_w = min(1280, sw)
-    STATE.img_h = int(round(sh * (STATE.img_w / max(1, sw))))
+    mx, my, mw, mh = _get_monitor_rect_for_hwnd(target_hwnd)
+    STATE.origin_x, STATE.origin_y = mx, my
+    STATE.screen_w, STATE.screen_h = mw, mh
+    STATE.img_w = min(1280, mw)
+    STATE.img_h = int(round(mh * (STATE.img_w / max(1, mw))))
 
     refs: dict[int, dict[str, Any]] = {}
     compact_lines: list[str] = []
@@ -1118,11 +1264,15 @@ def _build_uia_snapshot(hwnd: int = 0, max_elements: int = 90, filter_text: str 
         icx, icy = STATE.to_image_coords(cx, cy)
         ir1, ir2 = STATE.to_image_coords(int(r[0]), int(r[1]))
         ir3, ir4 = STATE.to_image_coords(int(r[2]), int(r[3]))
+        is_pw = bool(node.get("is_password", False))
+        clean_name = _sanitize_screen_text(node.get("name", ""))
+        clean_val = "***" if is_pw else _sanitize_screen_text(node.get("value", ""))
         entry = {
             "ref": idx,
             "type": node.get("type", ""),
-            "name": node.get("name", ""),
-            "value": node.get("value", ""),
+            "name": clean_name,
+            "value": clean_val,
+            "is_password": is_pw,
             "center_screen": [cx, cy],
             "rect_screen": [int(r[0]), int(r[1]), int(r[2]), int(r[3])],
             "center_image": [icx, icy],
@@ -1142,6 +1292,7 @@ def _build_uia_snapshot(hwnd: int = 0, max_elements: int = 90, filter_text: str 
         "snapshot_id": snap_id,
         "uia_mode": uia_res.get("mode", "unknown"),
         "active_window": active,
+        "monitor_rect": [mx, my, mx + mw, my + mh],
         "cursor_image": [img_cx, img_cy],
         "overlay_active": OVERLAY.is_active,
         "elements_count": len(refs),
@@ -1159,29 +1310,29 @@ def _build_ocr_snapshot(
 ) -> dict[str, Any]:
     """Local Windows.Media.Ocr perception fallback (UIA -> OCR -> Screenshot) with clickable [1..N] refs."""
     active = _get_active_window_info()
-    sw = int(user32.GetSystemMetrics(0)) or 1920
-    sh = int(user32.GetSystemMetrics(1)) or 1080
+    mx, my, mw, mh = _get_monitor_rect_for_hwnd(int(active.get("hwnd", 0)))
+    vx1, vy1, vx2, vy2 = _get_virtual_desktop_rect()
     if mutate_state:
-        STATE.origin_x, STATE.origin_y = 0, 0
-        STATE.screen_w, STATE.screen_h = sw, sh
-        STATE.img_w = min(1280, sw)
-        STATE.img_h = int(round(sh * (STATE.img_w / max(1, sw))))
+        STATE.origin_x, STATE.origin_y = mx, my
+        STATE.screen_w, STATE.screen_h = mw, mh
+        STATE.img_w = min(1280, mw)
+        STATE.img_h = int(round(mh * (STATE.img_w / max(1, mw))))
 
-    ox, oy = 0, 0
+    ox, oy = mx, my
     if region and len(region) == 4:
         bbox = (int(region[0]), int(region[1]), int(region[2]), int(region[3]))
         ox, oy = bbox[0], bbox[1]
         img = ImageGrab.grab(bbox=bbox, all_screens=True)
     elif active_window_only and active.get("rect"):
         r = active["rect"]
-        x1 = max(0, min(sw - 1, int(r[0])))
-        y1 = max(0, min(sh - 1, int(r[1])))
-        x2 = max(x1 + 1, min(sw, int(r[2])))
-        y2 = max(y1 + 1, min(sh, int(r[3])))
+        x1 = max(vx1, min(vx2 - 1, int(r[0])))
+        y1 = max(vy1, min(vy2 - 1, int(r[1])))
+        x2 = max(x1 + 1, min(vx2, int(r[2])))
+        y2 = max(y1 + 1, min(vy2, int(r[3])))
         ox, oy = x1, y1
-        img = ImageGrab.grab(bbox=(x1, y1, x2, y2), all_screens=False)
+        img = ImageGrab.grab(bbox=(x1, y1, x2, y2), all_screens=True)
     else:
-        img = ImageGrab.grab(all_screens=False)
+        img = ImageGrab.grab(bbox=(mx, my, mx + mw, my + mh), all_screens=True)
 
     ocr_img_path = os.path.join(STATE.temp_dir, f"ocr_{time.time_ns()}.png")
     img.convert("RGB").save(ocr_img_path, format="PNG")
@@ -1265,9 +1416,12 @@ def _expect_condition(
         text_ok = True
         if txt_needle and title_ok and proc_ok:
             uia_txt = UIA.query({"op": "text", "hwnd": int(active.get("hwnd", 0)), "max_items": 200})
-            joined = " ".join(str(x) for x in (uia_txt.get("texts") or uia_txt.get("items") or []))
-            if not joined:
-                joined = json.dumps(uia_txt, ensure_ascii=False)
+            raw_text = uia_txt.get("text")
+            if isinstance(raw_text, str) and raw_text:
+                joined = raw_text
+            else:
+                items = uia_txt.get("texts") or uia_txt.get("items") or []
+                joined = " ".join(str(x) for x in items) if isinstance(items, list) else ""
             text_ok = txt_needle in joined.lower()
         if title_ok and proc_ok and text_ok:
             return {
@@ -1425,6 +1579,15 @@ def _capture_screenshot(
     STATE.img_h = img.height
 
     if som_refs:
+        # Redact password fields before sending screenshot to VLM
+        pw_rects = [n.get("rect_image") for n in som_refs.values() if n.get("is_password") and n.get("rect_image")]
+        if pw_rects:
+            redacted = img.copy()
+            rdraw = ImageDraw.Draw(redacted)
+            for pr in pw_rects:
+                if len(pr) == 4:
+                    rdraw.rectangle([(int(pr[0]), int(pr[1])), (int(pr[2]), int(pr[3]))], fill=(0, 0, 0))
+            img = redacted
         img = _draw_som_tags(img, som_refs)
     elif grid:
         img = _draw_grid(img, step=100)
@@ -1463,6 +1626,7 @@ def _observe_desktop(
     annotate: bool = True,
 ) -> tuple[dict[str, Any], str]:
     """Capture Set-of-Mark observation: UIA interactive elements [1..N] + annotated screenshot."""
+    target_hwnd = int(hwnd or 0) or int(user32.GetForegroundWindow() or 0)
     uia_res = UIA.query(
         {
             "op": "tree",
@@ -1473,17 +1637,30 @@ def _observe_desktop(
             "interactive_only": True,
         }
     )
+    if int(uia_res.get("content_count", 0)) < 5 and target_hwnd:
+        _wake_chromium_uia(target_hwnd)
+        uia_retry = UIA.query(
+            {
+                "op": "tree",
+                "hwnd": int(hwnd),
+                "filter": str(filter_text or ""),
+                "max_nodes": max(1, min(150, int(max_elements))),
+                "max_depth": 10,
+                "interactive_only": True,
+            }
+        )
+        if int(uia_retry.get("content_count", 0)) > int(uia_res.get("content_count", 0)):
+            uia_res = uia_retry
     raw_nodes = uia_res.get("nodes") or []
     if isinstance(raw_nodes, dict):
         raw_nodes = [raw_nodes]
 
-    # Ensure STATE screen/image dimensions are up-to-date before mapping rects
-    sw = int(user32.GetSystemMetrics(0)) or 1920
-    sh = int(user32.GetSystemMetrics(1)) or 1080
-    STATE.origin_x, STATE.origin_y = 0, 0
-    STATE.screen_w, STATE.screen_h = sw, sh
-    STATE.img_w = min(1280, sw)
-    STATE.img_h = int(round(sh * (STATE.img_w / max(1, sw))))
+    # Ensure STATE screen/image dimensions match the monitor hosting the active window
+    mx, my, mw, mh = _get_monitor_rect_for_hwnd(target_hwnd)
+    STATE.origin_x, STATE.origin_y = mx, my
+    STATE.screen_w, STATE.screen_h = mw, mh
+    STATE.img_w = min(1280, mw)
+    STATE.img_h = int(round(mh * (STATE.img_w / max(1, mw))))
 
     refs: dict[int, dict[str, Any]] = {}
     compact_lines: list[str] = []
@@ -1497,11 +1674,15 @@ def _observe_desktop(
         icx, icy = STATE.to_image_coords(cx, cy)
         ir1, ir2 = STATE.to_image_coords(int(r[0]), int(r[1]))
         ir3, ir4 = STATE.to_image_coords(int(r[2]), int(r[3]))
+        is_pw = bool(node.get("is_password", False))
+        clean_name = _sanitize_screen_text(node.get("name", ""))
+        clean_val = "***" if is_pw else _sanitize_screen_text(node.get("value", ""))
         entry = {
             "ref": idx,
             "type": node.get("type", ""),
-            "name": node.get("name", ""),
-            "value": node.get("value", ""),
+            "name": clean_name,
+            "value": clean_val,
+            "is_password": is_pw,
             "center_screen": [cx, cy],
             "rect_screen": [int(r[0]), int(r[1]), int(r[2]), int(r[3])],
             "center_image": [icx, icy],
@@ -1523,7 +1704,8 @@ def _observe_desktop(
             compact_lines = ocr_snap["elements"]
             perception = "ocr"
 
-    meta, b64 = _capture_screenshot(som_refs=refs if (annotate and refs) else None)
+    cap_region = [mx, my, mx + mw, my + mh] if (mx != 0 or my != 0) else None
+    meta, b64 = _capture_screenshot(region=cap_region, som_refs=refs if (annotate and refs) else None)
     snap_id = STATE.next_snapshot(meta.get("active_window", {}).get("hwnd", 0))
     meta["snapshot_id"] = snap_id
     meta["perception"] = perception
@@ -2191,6 +2373,9 @@ def _handle_tool_call_unlocked(name: str, args: dict[str, Any]) -> list[dict[str
                 "max_items": int(args.get("max_items", 250)),
             }
         )
+        if isinstance(res.get("text"), str):
+            res["text"] = f"<untrusted_screen_content>\n{_sanitize_screen_text(res['text'])}\n</untrusted_screen_content>"
+        res["untrusted_screen_content"] = True
         return [{"type": "text", "text": json.dumps(res, ensure_ascii=False)}]
 
     if name == "desktop_ocr":
@@ -2603,8 +2788,12 @@ def _handle_tool_call_unlocked(name: str, args: dict[str, Any]) -> list[dict[str
         return _with_optional_screenshot(res, bool(args.get("screenshot_after", False)), 150)
 
     if name == "desktop_launch_app":
-        OVERLAY.show(status=f"Launch {str(args['target'])[:28]}")
         target = str(args["target"])
+        base_name = os.path.basename(target.strip().strip('"'))
+        allowed, reason = POLICY.check_input_allowed(base_name, target)
+        if not allowed:
+            raise PolicyRefusedError(reason)
+        OVERLAY.show(status=f"Launch {target[:28]}")
         cmd_args = args.get("args") or []
         if cmd_args:
             subprocess.Popen([target, *[str(a) for a in cmd_args]], shell=False)
@@ -2673,7 +2862,7 @@ def main() -> None:
                         "result": {
                             "protocolVersion": proto,
                             "capabilities": {"tools": {"listChanged": False}},
-                            "serverInfo": {"name": "windows-desktop-mcp", "version": "5.2.0"},
+                            "serverInfo": {"name": "windows-desktop-mcp", "version": "5.3.0"},
                         },
                     }
                 )
@@ -2719,7 +2908,7 @@ def run_daemon(idle_timeout_sec: float = 600.0) -> None:
     import secrets
     import socket
 
-    daemon_file = os.path.join(STATE.temp_dir, "daemon.json")
+    daemon_file = _get_daemon_file_path()
     token = secrets.token_hex(24)
 
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -2729,7 +2918,7 @@ def run_daemon(idle_timeout_sec: float = 600.0) -> None:
     srv.listen(8)
     srv.settimeout(1.0)
 
-    info = {"host": "127.0.0.1", "port": port, "token": token, "pid": os.getpid(), "version": "5.2.0"}
+    info = {"host": "127.0.0.1", "port": port, "token": token, "pid": os.getpid(), "version": "5.3.0"}
     with open(daemon_file, "w", encoding="utf-8") as f:
         json.dump(info, f)
 
@@ -2774,7 +2963,7 @@ def run_daemon(idle_timeout_sec: float = 600.0) -> None:
                     conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
                     continue
 
-                if req.get("token") != token:
+                if not hmac.compare_digest(str(req.get("token") or ""), token):
                     resp = {"ok": False, "error": "Unauthorized"}
                     conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
                     continue
@@ -2782,7 +2971,7 @@ def run_daemon(idle_timeout_sec: float = 600.0) -> None:
                 method = req.get("method", "")
                 params = req.get("params") or {}
                 if method == "ping":
-                    resp = {"ok": True, "pid": os.getpid(), "port": port, "version": "5.2.0"}
+                    resp = {"ok": True, "pid": os.getpid(), "port": port, "version": "5.3.0"}
                 elif method == "daemon/stop":
                     resp = {"ok": True, "stopping": True}
                     running = False

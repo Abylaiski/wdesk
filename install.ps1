@@ -34,6 +34,10 @@ if ($Client -eq "print") {
 }
 
 Write-Host "Checking Python and Pillow..."
+$pyCmd = Get-Command python -ErrorAction SilentlyContinue
+if (-not $pyCmd -or ($pyCmd.Source -like "*\Microsoft\WindowsApps\python.exe")) {
+    throw "Python 3.10+ not found (or only Microsoft Store stub detected). Install Python from https://python.org and ensure it is on PATH."
+}
 python --version | Out-Null
 $hasPil = python -c "import PIL" 2>$null
 if ($LASTEXITCODE -ne 0) {
@@ -74,7 +78,7 @@ if ($Client -eq "claude") {
 }
 
 Write-Host "Installing plugin to $dest ..."
-New-Item -ItemType Directory -Path "$dest\server", "$dest\agents", "$dest\rules", "$dest\skills\windows-desktop\references" -Force | Out-Null
+New-Item -ItemType Directory -Path "$dest\server", "$dest\cli", "$dest\agents", "$dest\rules", "$dest\skills\windows-desktop\references" -Force | Out-Null
 
 Copy-Item (Join-Path $repoRoot "plugin.json") "$dest\" -Force
 Copy-Item (Join-Path $repoRoot "README.md") "$dest\" -Force
@@ -82,6 +86,8 @@ Copy-Item (Join-Path $repoRoot "server\windows_desktop_mcp.py") "$dest\server\" 
 Copy-Item (Join-Path $repoRoot "server\uia_worker.ps1") "$dest\server\" -Force
 Copy-Item (Join-Path $repoRoot "server\ocr_worker.ps1") "$dest\server\" -Force
 Copy-Item (Join-Path $repoRoot "server\overlay.py") "$dest\server\" -Force
+Copy-Item (Join-Path $repoRoot "cli\wdesk.py") "$dest\cli\" -Force
+Copy-Item (Join-Path $repoRoot "wdesk.cmd") "$dest\" -Force
 Copy-Item (Join-Path $repoRoot "agents\desktop.md") "$dest\agents\" -Force
 Copy-Item (Join-Path $repoRoot "rules\AGENTS.md") "$dest\rules\" -Force
 Copy-Item (Join-Path $repoRoot "skills\windows-desktop\SKILL.md") "$dest\skills\windows-desktop\" -Force

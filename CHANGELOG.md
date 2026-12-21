@@ -1,6 +1,25 @@
 # Changelog
 
-All notable changes to `windows-desktop-mcp` are documented here.
+All notable changes to `wdesk` are documented here.
+
+## [5.3.0] - 2026-12-21
+### Performance
+- Eliminated duplicate `CacheRequest` traversal in `server/uia_worker.ps1` (single `FromHandle` cache pass with in-memory Document prioritization), reducing warm UIA query latency by ~21%.
+- Unified default OCR execution into the already-warm `uia_worker.ps1` process (removing the duplicate PowerShell worker and ~50 MB RAM overhead) and switched auto language selection to `TryCreateFromUserProfileLanguages()`.
+- Cached static GDI brushes and font in `server/overlay.py` instead of recreating them on every `WM_PAINT`.
+
+### Fixed
+- Fixed multi-monitor coordinate handling across `_build_uia_snapshot`, `_build_ocr_snapshot` (preventing negative-coordinate secondary monitors from collapsing to 1px), `_wait_idle`, `_observe_desktop`, and `server/overlay.py` (all-monitor border + `WM_DISPLAYCHANGE`).
+- Filtered cloaked UWP and other-virtual-desktop windows in `_list_windows` via `DwmGetWindowAttribute(DWMWA_CLOAKED)`.
+- Added non-blocking `WM_GETOBJECT` wake-up (`SendMessageTimeoutW` + `SMTO_ABORTIFHUNG`) for lazy Electron/Chromium accessibility trees when `content_count < 5`.
+- Fixed `_expect_condition` text matching to read the worker's `"text"` field instead of falling back to `json.dumps()` and false-matching metadata keys.
+- Checked `SendInput` return values and surfaced `blocked_by_uipi: true` when UIPI drops synthetic input.
+
+### Security & Packaging
+- Enforced `AppPolicy` inside `desktop_launch_app`.
+- Masked `IsPasswordProperty` values in UIA output, redacted password bounding boxes on screenshots, stripped invisible Unicode bidi/tag characters, and wrapped `desktop_extract_text` output in `<untrusted_screen_content>`.
+- Moved `daemon.json` from `%TEMP%` to `%LOCALAPPDATA%\wdesk\daemon.json` and switched daemon token checks to `hmac.compare_digest`.
+- Updated `install.ps1` to copy `cli/wdesk.py` and `wdesk.cmd` and detect Microsoft Store `python.exe` stubs.
 
 ## [5.2.0] - 2026-12-19
 ### Added

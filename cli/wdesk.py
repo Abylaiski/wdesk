@@ -25,7 +25,16 @@ from typing import Any
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.dirname(SCRIPT_DIR)
 SERVER_SCRIPT = os.path.join(REPO_ROOT, "server", "windows_desktop_mcp.py")
-DAEMON_FILE = os.path.join(tempfile.gettempdir(), "windows_desktop_mcp", "daemon.json")
+
+
+def _default_daemon_file() -> str:
+    local_app = os.environ.get("LOCALAPPDATA", "")
+    if local_app:
+        return os.path.join(local_app, "wdesk", "daemon.json")
+    return os.path.join(tempfile.gettempdir(), "windows_desktop_mcp", "daemon.json")
+
+
+DAEMON_FILE = _default_daemon_file()
 
 
 def _configure_utf8() -> None:

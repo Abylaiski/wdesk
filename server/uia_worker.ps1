@@ -49,17 +49,24 @@ try {
         return $netTask.Result
     }
 
+    $script:DefaultOcrEngine = $null
+    try {
+        $script:DefaultOcrEngine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+    } catch {}
     foreach ($lang in [Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages) {
         $eng = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($lang)
         if ($null -ne $eng) {
             $script:OcrEngines[$lang.LanguageTag.ToLowerInvariant()] = $eng
         }
     }
-    if ($script:OcrEngines.Count -eq 0) {
-        $defEng = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
-        if ($null -ne $defEng) { $script:OcrEngines["default"] = $defEng }
+    if ($null -eq $script:DefaultOcrEngine -and $script:OcrEngines.Count -gt 0) {
+        if ($script:OcrEngines.ContainsKey("en-us")) {
+            $script:DefaultOcrEngine = $script:OcrEngines["en-us"]
+        } else {
+            $script:DefaultOcrEngine = ($script:OcrEngines.Values | Select-Object -First 1)
+        }
     }
-    $script:OcrReady = ($script:OcrEngines.Count -gt 0)
+    $script:OcrReady = ($null -ne $script:DefaultOcrEngine -or $script:OcrEngines.Count -gt 0)
 } catch {
     $script:OcrReady = $false
 }
@@ -77,13 +84,13 @@ function Invoke-WinOcr {
         return @{ ok = $false; error = "Image file not found: $ImagePath"; lines = @(); words = @() }
     }
 
-    # Pick best OCR engine: prefer 'ru' when available (recognizes both Cyrillic & Latin), else en-us / first
+    # Pick best OCR engine: explicit lang if requested, else Windows user profile default, else en-us / first
     $engine = $null
     $langLow = if ($Lang) { $Lang.ToLowerInvariant() } else { "auto" }
     if ($langLow -ne "auto" -and $script:OcrEngines.ContainsKey($langLow)) {
         $engine = $script:OcrEngines[$langLow]
-    } elseif ($script:OcrEngines.ContainsKey("ru")) {
-        $engine = $script:OcrEngines["ru"]
+    } elseif ($null -ne $script:DefaultOcrEngine) {
+        $engine = $script:DefaultOcrEngine
     } elseif ($script:OcrEngines.ContainsKey("en-us")) {
         $engine = $script:OcrEngines["en-us"]
     } else {
@@ -166,7 +173,32 @@ $subtreeCache.Add([System.Windows.Automation.AutomationElement]::NameProperty)
 $subtreeCache.Add([System.Windows.Automation.AutomationElement]::ControlTypeProperty)
 $subtreeCache.Add([System.Windows.Automation.AutomationElement]::BoundingRectangleProperty)
 $subtreeCache.Add([System.Windows.Automation.AutomationElement]::IsOffscreenProperty)
+$subtreeCache.Add([System.Windows.Automation.AutomationElement]::IsPasswordProperty)
 $subtreeCache.Add([System.Windows.Automation.ValuePattern]::ValueProperty)
+
+function Find-CachedDocument {
+    param([System.Windows.Automation.AutomationElement]$RootEl, [int]$MaxVisit = 400)
+    $q = New-Object System.Collections.Generic.Queue[System.Windows.Automation.AutomationElement]
+    $q.Enqueue($RootEl)
+    $seen = 0
+    while ($q.Count -gt 0 -and $seen -lt $MaxVisit) {
+        $cur = $q.Dequeue()
+        $seen++
+        try {
+            $ct = $cur.Cached.ControlType
+            if ($null -ne $ct -and $ct.ProgrammaticName -eq "ControlType.Document") {
+                return $cur
+            }
+            $ch = $cur.CachedChildren
+            if ($null -ne $ch) {
+                for ($i = 0; $i -lt $ch.Count; $i++) {
+                    $q.Enqueue($ch[$i])
+                }
+            }
+        } catch {}
+    }
+    return $null
+}
 
 function Collect-CachedSubtree {
     param(
@@ -178,7 +210,8 @@ function Collect-CachedSubtree {
         [bool]$InteractiveOnly,
         [bool]$IncludeSoftClickable,
         [System.Collections.Generic.List[object]]$Results,
-        [System.Collections.Generic.HashSet[string]]$SeenKeys
+        [System.Collections.Generic.HashSet[string]]$SeenKeys,
+        [System.Windows.Automation.AutomationElement]$SkipEl = $null
     )
     $queue = New-Object System.Collections.Generic.Queue[object]
     $queue.Enqueue(@{ el = $StartEl; depth = 0 })
@@ -189,6 +222,9 @@ function Collect-CachedSubtree {
     while ($queue.Count -gt 0 -and $Results.Count -lt $MaxNodes -and $visited -lt $maxVisit) {
         $item = $queue.Dequeue()
         $el = $item.el
+        if ($null -ne $SkipEl -and [object]::ReferenceEquals($el, $SkipEl)) {
+            continue
+        }
         $depth = $item.depth
         $visited++
 
@@ -198,6 +234,8 @@ function Collect-CachedSubtree {
             $ctype = if ($c.ControlType) { $c.ControlType.ProgrammaticName -replace '^ControlType\.', '' } else { "" }
             $rect = $c.BoundingRectangle
             $offscreen = $c.IsOffscreen
+            $isPassword = $false
+            try { $isPassword = [bool]$c.IsPassword } catch {}
 
             $hasBounds = (-not $offscreen) -and (-not [double]::IsInfinity($rect.Width)) -and ($rect.Width -gt 4) -and ($rect.Height -gt 4)
             $isStrict = $ctype -in $strictInteractiveTypes
@@ -211,13 +249,17 @@ function Collect-CachedSubtree {
 
                 if (($r - $l) -gt 4 -and ($b - $t) -gt 4) {
                     $val = ""
-                    try {
-                        $rawVal = $el.GetCachedPropertyValue([System.Windows.Automation.ValuePattern]::ValueProperty, $true)
-                        if ($null -ne $rawVal -and $rawVal -ne $notSupported) {
-                            $val = [string]$rawVal
-                            if ($val.Length -gt 100) { $val = $val.Substring(0, 100) + "..." }
-                        }
-                    } catch {}
+                    if ($isPassword) {
+                        $val = "***"
+                    } else {
+                        try {
+                            $rawVal = $el.GetCachedPropertyValue([System.Windows.Automation.ValuePattern]::ValueProperty, $true)
+                            if ($null -ne $rawVal -and $rawVal -ne $notSupported) {
+                                $val = [string]$rawVal
+                                if ($val.Length -gt 100) { $val = $val.Substring(0, 100) + "..." }
+                            }
+                        } catch {}
+                    }
 
                     $include = if ($InteractiveOnly) {
                         ($isStrict -and (($name.Length -gt 0) -or ($ctype -in @("Edit", "Button", "ComboBox")))) -or $isSoft
@@ -240,6 +282,7 @@ function Collect-CachedSubtree {
                                     type = $ctype
                                     name = if ($name.Length -gt 120) { $name.Substring(0, 120) + "..." } else { $name }
                                     value = $val
+                                    is_password = $isPassword
                                     rect = @([int][Math]::Round($l), [int][Math]::Round($t), [int][Math]::Round($r), [int][Math]::Round($b))
                                     center = @($cx, $cy)
                                 })
@@ -284,39 +327,32 @@ function Get-UiaNodes {
     $seenKeys = New-Object System.Collections.Generic.HashSet[string]
 
     try {
-        $liveRoot = [System.Windows.Automation.AutomationElement]::FromHandle($targetPtr)
-        $winName = try { $liveRoot.Current.Name } catch { "" }
-        $clipRect = try { $liveRoot.Current.BoundingRectangle } catch { New-Object System.Windows.Rect(0, 0, 10000, 10000) }
+        # Single-call CacheRequest (TreeScope.Subtree) eliminates double-caching of huge Document trees
+        $cachedRoot = $null
+        $subtreeCache.Push()
+        try {
+            $cachedRoot = [System.Windows.Automation.AutomationElement]::FromHandle($targetPtr)
+        } finally {
+            $subtreeCache.Pop()
+        }
+        if ($null -eq $cachedRoot) {
+            return @{ window = ""; mode = "none"; count = 0; content_count = 0; nodes = @() }
+        }
+
+        $winName = try { $cachedRoot.Cached.Name } catch { "" }
+        $clipRect = try { $cachedRoot.Cached.BoundingRectangle } catch { New-Object System.Windows.Rect(0, 0, 10000, 10000) }
         if ([double]::IsInfinity($clipRect.Width) -or $clipRect.Width -le 0) {
             $clipRect = New-Object System.Windows.Rect(0, 0, 10000, 10000)
         }
 
-        $docEl = $null
-        try {
-            $subtreeCache.Push()
-            try {
-                $docEl = $liveRoot.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $docCondition)
-            } finally {
-                $subtreeCache.Pop()
-            }
-        } catch {}
-
+        $docEl = Find-CachedDocument -RootEl $cachedRoot
         if ($null -ne $docEl) {
             $docBudget = [Math]::Max(20, [int]($MaxNodes * 0.8))
             Collect-CachedSubtree -StartEl $docEl -ClipRect $clipRect -FilterLower $filterLower -MaxNodes $docBudget -MaxDepth $MaxDepth -InteractiveOnly $InteractiveOnly -IncludeSoftClickable $true -Results $results -SeenKeys $seenKeys
         }
 
         if ($results.Count -lt $MaxNodes) {
-            $cachedRoot = $null
-            $subtreeCache.Push()
-            try {
-                $cachedRoot = [System.Windows.Automation.AutomationElement]::FromHandle($targetPtr)
-            } finally {
-                $subtreeCache.Pop()
-            }
-            if ($null -ne $cachedRoot) {
-                Collect-CachedSubtree -StartEl $cachedRoot -ClipRect $clipRect -FilterLower $filterLower -MaxNodes $MaxNodes -MaxDepth ([Math]::Min(8, $MaxDepth)) -InteractiveOnly $InteractiveOnly -IncludeSoftClickable $false -Results $results -SeenKeys $seenKeys
-            }
+            Collect-CachedSubtree -StartEl $cachedRoot -ClipRect $clipRect -FilterLower $filterLower -MaxNodes $MaxNodes -MaxDepth ([Math]::Min(8, $MaxDepth)) -InteractiveOnly $InteractiveOnly -IncludeSoftClickable $false -Results $results -SeenKeys $seenKeys -SkipEl $docEl
         }
 
         # Count real content elements below the window titlebar (top 60px) so titlebar-only windows trigger visual fallback
