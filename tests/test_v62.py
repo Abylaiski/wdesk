@@ -31,6 +31,9 @@ class WdeskV62Tests(unittest.TestCase):
                 proc.stdin.close()
                 raw = proc.stdout.readline().strip()
             finally:
+                proc.stdout.close()
+                if proc.stderr:
+                    proc.stderr.close()
                 proc.wait(timeout=5)
             data = json.loads(raw)
             names = [t["name"] for t in data["result"]["tools"]]

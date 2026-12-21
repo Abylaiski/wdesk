@@ -38,7 +38,8 @@ class DesktopMcpV42Tests(unittest.TestCase):
             with self.assertRaises(mcp.UserAbortError):
                 mcp._check_user_takeover((100, 100), check_mouse=True)
 
-        with mock.patch.object(mcp, "_is_escape_pressed", return_value=False):
+        with mock.patch.object(mcp, "_is_escape_pressed", return_value=False), \
+             mock.patch.object(mcp.RAWINPUT, "physical_takeover_detected", return_value=False):
             with mock.patch.object(mcp, "_get_cursor_pos", return_value=(300, 300)):
                 with self.assertRaises(mcp.UserAbortError):
                     mcp._check_user_takeover((100, 100), check_mouse=True)
