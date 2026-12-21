@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wdesk"
+version = "6.1.0"
+description = "Native Windows 10/11 computer-use MCP server, fast CLI, Ctrl+Space HUD, zero-LLM local router, and resilient macro runner."
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.10"
+authors = [{name = "Abylai B.", url = "https://github.com/Abylaiski"}]
+keywords = ["mcp", "windows", "computer-use", "ui-automation", "ocr", "cli", "desktop-automation"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Win32 (MS Windows)",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: Microsoft :: Windows :: Windows 10",
+    "Operating System :: Microsoft :: Windows :: Windows 11",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+]
+dependencies = ["Pillow>=10.0.0"]
+
+[project.urls]
+Homepage = "https://github.com/Abylaiski/wdesk"
+Repository = "https://github.com/Abylaiski/wdesk"
+Issues = "https://github.com/Abylaiski/wdesk/issues"
+
+[project.scripts]
+wdesk = "cli.wdesk:main"
+wdesk-mcp = "server.windows_desktop_mcp:main"
+
+[tool.setuptools.packages.find]
+include = ["cli*", "server*"]
+
+[tool.setuptools.package-data]
+server = ["*.ps1"]

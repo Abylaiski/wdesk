@@ -2,6 +2,13 @@
 
 All notable changes to `wdesk` are documented here.
 
+## [6.1.0] - 2026-12-21
+### Added
+- **Floating `Ctrl+Space` Windows HUD (`cli/hud.py`, `wdesk hud`)**: Spotlight/OpenSky-style borderless topmost command bar toggled globally via Win32 `RegisterHotKey` (`--hotkey ctrl+space|alt+space`, optional `--llm-cmd` forwarding for complex tasks).
+- **Zero-LLM Local Command Router (`cli/router.py`, `wdesk do "<command>"`)**: Deterministic Russian + English intent parser executing common commands (`click X`, `scroll down`, `close tab`, `highlight X`, `open notepad`, `@macro`) in 10-30 ms with zero LLM calls.
+- **Resilient Scenario Memory (`cli/macros.py`, `wdesk macro save|list|show|delete|run`)**: Reusable UIA/OCR workflows stored in `%LOCALAPPDATA%\wdesk\macros\` with `{{variable}}` template substitution.
+- **Standard Python packaging (`pyproject.toml`)**: Exposes `wdesk` and `wdesk-mcp` console scripts for `pip install .` / PyPI (`uvx wdesk`) distribution.
+
 ## [6.0.0] - 2026-12-21
 ### Added
 - **Hybrid `RAWINPUT` + `Esc` human takeover**: zero-hook Win32 `RAWINPUT` (`RIDEV_INPUTSINK`) listener distinguishes real hardware mouse input (`hDevice != NULL`) from synthetic `SendInput` (`hDevice == NULL`), paired with `GetAsyncKeyState(VK_ESCAPE)` fallback for UIPI/elevated windows.

@@ -3221,7 +3221,7 @@ def main() -> None:
                         "result": {
                             "protocolVersion": proto,
                             "capabilities": {"tools": {"listChanged": False}},
-                            "serverInfo": {"name": "windows-desktop-mcp", "version": "6.0.0"},
+                            "serverInfo": {"name": "windows-desktop-mcp", "version": "6.1.0"},
                         },
                     }
                 )
@@ -3277,7 +3277,7 @@ def run_daemon(idle_timeout_sec: float = 600.0) -> None:
     srv.listen(8)
     srv.settimeout(1.0)
 
-    info = {"host": "127.0.0.1", "port": port, "token": token, "pid": os.getpid(), "version": "6.0.0"}
+    info = {"host": "127.0.0.1", "port": port, "token": token, "pid": os.getpid(), "version": "6.1.0"}
     with open(daemon_file, "w", encoding="utf-8") as f:
         json.dump(info, f)
 
@@ -3330,7 +3330,7 @@ def run_daemon(idle_timeout_sec: float = 600.0) -> None:
                 method = req.get("method", "")
                 params = req.get("params") or {}
                 if method == "ping":
-                    resp = {"ok": True, "pid": os.getpid(), "port": port, "version": "6.0.0"}
+                    resp = {"ok": True, "pid": os.getpid(), "port": port, "version": "6.1.0"}
                 elif method == "daemon/stop":
                     resp = {"ok": True, "stopping": True}
                     running = False

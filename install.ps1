@@ -87,6 +87,10 @@ Copy-Item (Join-Path $repoRoot "server\uia_worker.ps1") "$dest\server\" -Force
 Copy-Item (Join-Path $repoRoot "server\ocr_worker.ps1") "$dest\server\" -Force
 Copy-Item (Join-Path $repoRoot "server\overlay.py") "$dest\server\" -Force
 Copy-Item (Join-Path $repoRoot "cli\wdesk.py") "$dest\cli\" -Force
+Copy-Item (Join-Path $repoRoot "cli\router.py") "$dest\cli\" -Force
+Copy-Item (Join-Path $repoRoot "cli\macros.py") "$dest\cli\" -Force
+Copy-Item (Join-Path $repoRoot "cli\hud.py") "$dest\cli\" -Force
+Copy-Item (Join-Path $repoRoot "cli\__init__.py") "$dest\cli\" -Force
 Copy-Item (Join-Path $repoRoot "wdesk.cmd") "$dest\" -Force
 Copy-Item (Join-Path $repoRoot "agents\desktop.md") "$dest\agents\" -Force
 Copy-Item (Join-Path $repoRoot "rules\AGENTS.md") "$dest\rules\" -Force

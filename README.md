@@ -89,12 +89,21 @@ cd wdesk
 Prefer zero-context-bloat CLI calls over MCP tool schemas? Use `wdesk.cmd` (or `python cli/wdesk.py`). It auto-starts a warm loopback daemon (`windows_desktop_mcp.py --daemon`, authenticated with a per-session token) so UIA (~27 ms), local OCR (~10 ms), overlay, and `snapshot_id` refs stay hot across commands:
 
 ```powershell
+.\wdesk.cmd hud                                         # Floating Ctrl+Space command bar (Spotlight / OpenSky style)
+.\wdesk.cmd do "click Save"                             # Instant zero-LLM local router (RU + EN, ~10-30 ms)
+.\wdesk.cmd macro save calc_42 '[{"op":"click_text","text":"7"},{"op":"click_text","text":"Multiply by"},{"op":"click_text","text":"6"},{"op":"click_text","text":"Equals"}]'
+.\wdesk.cmd macro run calc_42                           # Replay resilient UIA/OCR macro in 1 call
 .\wdesk.cmd windows
 .\wdesk.cmd observe
-.\wdesk.cmd click-text "Settings"
 .\wdesk.cmd annotate --text "Seven" --caption "UIA CacheRequest"
-.\wdesk.cmd batch '[{"op":"click_text","text":"7"},{"op":"click_text","text":"Multiply by"},{"op":"click_text","text":"6"},{"op":"click_text","text":"Equals"}]'
+.\wdesk.cmd batch --diff --dry-run '[{"op":"click_text","text":"7"}]'
 .\wdesk.cmd daemon stop
+```
+
+Or install globally as a Python CLI/MCP package (`wdesk` and `wdesk-mcp` commands):
+
+```powershell
+pip install .
 ```
 
 ### Antigravity plugin

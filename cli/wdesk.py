@@ -23,8 +23,13 @@ import time
 from typing import Any
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
 REPO_ROOT = os.path.dirname(SCRIPT_DIR)
 SERVER_SCRIPT = os.path.join(REPO_ROOT, "server", "windows_desktop_mcp.py")
+
+from macros import delete_macro, list_macros, load_macro, render_macro_actions, save_macro  # noqa: E402
+from router import parse_local_command  # noqa: E402
 
 
 def _default_daemon_file() -> str:
@@ -214,6 +219,30 @@ def build_parser() -> argparse.ArgumentParser:
     p_conf.add_argument("message", help="Prompt message for the human")
     p_conf.add_argument("--title", default="wdesk — Confirm Action")
 
+    p_do = sub.add_parser("do", help="Execute natural RU/EN command locally in ~10-30 ms (zero LLM)")
+    p_do.add_argument("command", nargs="+", help="Natural command, e.g. 'click Save', 'scroll down', '@macro'")
+
+    p_macro = sub.add_parser("macro", help="Manage and run resilient UIA/OCR workflow macros")
+    macro_sub = p_macro.add_subparsers(dest="macro_action", required=True)
+    m_save = macro_sub.add_parser("save", help="Save a named macro from JSON actions")
+    m_save.add_argument("name")
+    m_save.add_argument("actions_json", help="JSON array of desktop_batch actions")
+    m_save.add_argument("--desc", default="", help="Optional description")
+    macro_sub.add_parser("list", help="List saved macros")
+    m_show = macro_sub.add_parser("show", help="Show macro JSON")
+    m_show.add_argument("name")
+    m_del = macro_sub.add_parser("delete", help="Delete a macro")
+    m_del.add_argument("name")
+    m_run = macro_sub.add_parser("run", help="Run a saved macro via warm daemon")
+    m_run.add_argument("name")
+    m_run.add_argument("--var", action="append", default=[], help="Template variable key=value")
+    m_run.add_argument("--dry-run", action="store_true")
+
+    p_hud = sub.add_parser("hud", help="Launch floating Ctrl+Space command bar overlay")
+    p_hud.add_argument("--hotkey", default="ctrl+space", help="Global toggle hotkey (default: ctrl+space)")
+    p_hud.add_argument("--llm-cmd", default="", help="Optional shell command for complex tasks, e.g. 'claude -p \"{prompt}\"'")
+    p_hud.add_argument("--hidden", action="store_true", help="Start hidden in background until hotkey is pressed")
+
     p_shot = sub.add_parser("screenshot", help="Capture JPEG screenshot")
     p_shot.add_argument("--grid", action="store_true")
     p_shot.add_argument("--out", default="", help="Optional path to save JPEG")
@@ -312,6 +341,53 @@ def main(argv: list[str] | None = None) -> int:
         )
     if args.cmd == "confirm":
         return _call_tool("desktop_confirm", {"title": args.title, "message": args.message})
+    if args.cmd == "do":
+        cmd_text = " ".join(args.command).strip()
+        parsed = parse_local_command(cmd_text)
+        if not parsed.get("matched"):
+            print(json.dumps(parsed, ensure_ascii=False))
+            return 2
+        if parsed.get("kind") == "macro":
+            mdata = load_macro(parsed["macro_name"])
+            actions = render_macro_actions(mdata["actions"])
+            return _call_tool("desktop_batch", {"actions": actions, "return_mode": "uia", "keep_overlay": False})
+        return _call_tool(parsed["tool"], parsed["arguments"])
+    if args.cmd == "macro":
+        if args.macro_action == "list":
+            print(json.dumps({"macros": list_macros()}, ensure_ascii=False))
+            return 0
+        if args.macro_action == "show":
+            print(json.dumps(load_macro(args.name), ensure_ascii=False, indent=2))
+            return 0
+        if args.macro_action == "delete":
+            res = delete_macro(args.name)
+            print(json.dumps(res, ensure_ascii=False))
+            return 0 if res.get("ok") else 1
+        if args.macro_action == "save":
+            actions = json.loads(args.actions_json)
+            res = save_macro(args.name, actions, description=args.desc)
+            print(json.dumps(res, ensure_ascii=False))
+            return 0
+        if args.macro_action == "run":
+            mdata = load_macro(args.name)
+            vars_map: dict[str, str] = {}
+            for kv in args.var or []:
+                if "=" in kv:
+                    k, v = kv.split("=", 1)
+                    vars_map[k.strip()] = v
+            actions = render_macro_actions(mdata["actions"], vars_map)
+            return _call_tool("desktop_batch", {"actions": actions, "return_mode": "uia", "dry_run": args.dry_run, "keep_overlay": False})
+    if args.cmd == "hud":
+        from hud import run_hud
+
+        def _hud_call(tool_name: str, tool_args: dict[str, Any]) -> tuple[int, str]:
+            info = _ensure_daemon()
+            resp = _send_daemon(info, "tools/call", {"name": tool_name, "arguments": tool_args})
+            content = resp.get("content") or []
+            txt = next((c.get("text", "") for c in content if c.get("type") == "text"), "")
+            return (0 if resp.get("ok") and not resp.get("isError") else 1), txt
+
+        return run_hud(_hud_call, hotkey=args.hotkey, llm_cmd=args.llm_cmd, start_visible=not args.hidden)
     if args.cmd == "screenshot":
         return _call_tool("desktop_screenshot", {"grid": args.grid}, save_image=args.out)
     if args.cmd == "overlay":
