@@ -17,12 +17,44 @@ $ErrorActionPreference = "Stop"
 $repoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $dest = Join-Path $env:USERPROFILE ".gemini\config\plugins\windows-desktop"
 
+function Resolve-RealPython {
+    # 1. Try 'python' on PATH, skipping the Microsoft Store App Execution Alias stub
+    $pyCmd = Get-Command python -ErrorAction SilentlyContinue
+    if ($pyCmd -and ($pyCmd.Source -notlike "*\Microsoft\WindowsApps\*")) {
+        try {
+            $exe = (& $pyCmd.Source -c "import sys; print(sys.executable)" 2>$null | Select-Object -First 1).Trim()
+            if ($LASTEXITCODE -eq 0 -and $exe -and (Test-Path $exe)) { return $exe }
+        } catch {}
+    }
+    # 2. Try the Windows Python Launcher ('py -3')
+    $pyLauncher = Get-Command py -ErrorAction SilentlyContinue
+    if ($pyLauncher) {
+        try {
+            $exe = (& $pyLauncher.Source -3 -c "import sys; print(sys.executable)" 2>$null | Select-Object -First 1).Trim()
+            if ($LASTEXITCODE -eq 0 -and $exe -and (Test-Path $exe)) { return $exe }
+        } catch {}
+    }
+    # 3. Probe standard Windows Python install directories (newest version first)
+    $patterns = @(
+        (Join-Path $env:LOCALAPPDATA "Programs\Python\Python3*\python.exe"),
+        "C:\Python3*\python.exe",
+        "C:\Program Files\Python3*\python.exe"
+    )
+    foreach ($pat in $patterns) {
+        $found = Get-Item -Path $pat -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
+        if ($found) { return $found.FullName }
+    }
+    throw "Python 3.10+ not found (or only Microsoft Store stub detected). Install Python from https://python.org and re-run .\install.ps1."
+}
+
+$pyExe = Resolve-RealPython
+
 if ($Client -eq "print") {
     $serverPath = Join-Path $repoRoot "server\windows_desktop_mcp.py"
     $snippet = @{
         mcpServers = @{
             "windows-desktop-mcp" = @{
-                command = "python"
+                command = $pyExe
                 args = @("-u", $serverPath)
                 env = @{
                     PYTHONIOENCODING = "utf-8"
@@ -36,16 +68,16 @@ if ($Client -eq "print") {
     exit 0
 }
 
-Write-Host "Checking Python and Pillow..."
-$pyCmd = Get-Command python -ErrorAction SilentlyContinue
-if (-not $pyCmd -or ($pyCmd.Source -like "*\Microsoft\WindowsApps\python.exe")) {
-    throw "Python 3.10+ not found (or only Microsoft Store stub detected). Install Python from https://python.org and ensure it is on PATH."
-}
-python --version | Out-Null
-$hasPil = python -c "import PIL" 2>$null
-if ($LASTEXITCODE -ne 0) {
+Write-Host "Using Python: $pyExe"
+Write-Host "Checking Pillow..."
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+& $pyExe -c "import PIL" 2>$null | Out-Null
+$pilExit = $LASTEXITCODE
+$ErrorActionPreference = $prevEap
+if ($pilExit -ne 0) {
     Write-Host "Installing Pillow..."
-    python -m pip install --user -r (Join-Path $repoRoot "requirements.txt")
+    & $pyExe -m pip install --user -r (Join-Path $repoRoot "requirements.txt")
 }
 
 if ($Client -eq "claude") {
@@ -66,11 +98,12 @@ if ($Client -eq "claude") {
         foreach ($p in $cfgObj["mcpServers"].PSObject.Properties) { $servers[$p.Name] = $p.Value }
     }
     $servers["windows-desktop-mcp"] = @{
-        command = "python"
+        command = $pyExe
         args = @("-u", $serverPath)
         env = @{
             PYTHONIOENCODING = "utf-8"
             PYTHONUNBUFFERED = "1"
+            WINDOWS_DESKTOP_MCP_PROFILE = $Profile
         }
     }
     $cfgObj["mcpServers"] = $servers
@@ -104,11 +137,12 @@ $serverPath = Join-Path $dest "server\windows_desktop_mcp.py"
 $mcpConfig = @{
     mcpServers = @{
         "windows-desktop-mcp" = @{
-            command = "python"
+            command = $pyExe
             args = @("-u", $serverPath)
             env = @{
                 PYTHONIOENCODING = "utf-8"
                 PYTHONUNBUFFERED = "1"
+                WINDOWS_DESKTOP_MCP_PROFILE = $Profile
             }
         }
     }
