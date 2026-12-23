@@ -1,9 +1,13 @@
 import os
 import sys
 import tempfile
-import tomllib
 import unittest
 from unittest import mock
+
+try:
+    import tomllib  # Python 3.11+
+except ModuleNotFoundError:
+    tomllib = None
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CLI_DIR = os.path.join(REPO_ROOT, "cli")
@@ -83,11 +87,18 @@ class WdeskV61Tests(unittest.TestCase):
 
     def test_pyproject_toml_valid_and_has_console_scripts(self) -> None:
         pyproject_path = os.path.join(REPO_ROOT, "pyproject.toml")
-        with open(pyproject_path, "rb") as f:
-            data = tomllib.load(f)
-        self.assertEqual(data["project"]["name"], "wdesk")
-        self.assertIn("wdesk", data["project"]["scripts"])
-        self.assertIn("wdesk-mcp", data["project"]["scripts"])
+        if tomllib is not None:
+            with open(pyproject_path, "rb") as f:
+                data = tomllib.load(f)
+            self.assertEqual(data["project"]["name"], "wdesk")
+            self.assertIn("wdesk", data["project"]["scripts"])
+            self.assertIn("wdesk-mcp", data["project"]["scripts"])
+        else:
+            with open(pyproject_path, "r", encoding="utf-8") as f:
+                raw = f.read()
+            self.assertIn('name = "wdesk"', raw)
+            self.assertIn('wdesk = "cli.wdesk:main"', raw)
+            self.assertIn('wdesk-mcp = "server.windows_desktop_mcp:main"', raw)
 
 
 if __name__ == "__main__":
