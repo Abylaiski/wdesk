@@ -263,6 +263,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     _configure_utf8()
+    if sys.platform != "win32":
+        sys.stderr.write(
+            "wdesk CLI requires Windows 10/11 (Win32 + UI Automation + WinRT OCR).\n"
+            f"Detected platform: {sys.platform}\n"
+        )
+        return 2
     args = build_parser().parse_args(argv)
 
     if args.cmd == "daemon":

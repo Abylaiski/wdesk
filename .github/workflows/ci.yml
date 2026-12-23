@@ -11,7 +11,7 @@ jobs:
     runs-on: windows-latest
     strategy:
       matrix:
-        python-version: ["3.11", "3.12"]
+        python-version: ["3.10", "3.11", "3.12"]
 
     steps:
       - uses: actions/checkout@v4
@@ -24,5 +24,23 @@ jobs:
       - name: Install dependencies
         run: python -m pip install -r requirements.txt
 
-      - name: Run unit and integration tests
+      - name: Run unit, integration, and install-matrix simulation tests
         run: python -m unittest discover -s tests -v
+
+  test-non-windows-guard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verify clean platform guard on Linux
+        run: |
+          python -c "
+          import subprocess, sys
+          for script in ('server/windows_desktop_mcp.py', 'cli/wdesk.py'):
+              r = subprocess.run([sys.executable, script], capture_output=True, text=True)
+              assert r.returncode == 2, f'{script} returned {r.returncode}: {r.stderr}'
+              assert 'requires Windows 10/11' in r.stderr, r.stderr
+          print('Non-Windows platform guard OK')
+          "

@@ -29,6 +29,13 @@ import time
 import traceback
 from typing import Any
 
+if sys.platform != "win32":
+    sys.stderr.write(
+        "wdesk (windows-desktop-mcp) requires Windows 10/11 (Win32 + UI Automation + WinRT OCR).\n"
+        f"Detected platform: {sys.platform}\n"
+    )
+    sys.exit(2)
+
 from PIL import Image, ImageDraw, ImageGrab
 
 

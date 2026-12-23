@@ -1,12 +1,13 @@
-# Installs the windows-desktop plugin into Antigravity's global plugin directory,
-# or prints / writes standalone MCP config for Claude Desktop or Cursor.
+# Installs wdesk into Antigravity, Claude Desktop, Codex CLI, Cursor/VS Code, or prints MCP JSON.
 # Usage:
-#   .\install.ps1                   (default: installs Antigravity plugin)
-#   .\install.ps1 -Client print     (prints standalone MCP JSON snippet)
-#   .\install.ps1 -Client claude    (writes/merges into Claude Desktop config)
+#   .\install.cmd                   (recommended: bypasses Restricted PowerShell ExecutionPolicy)
+#   .\install.cmd -Client codex     (prints ready-to-run Codex CLI mcp add + config.toml snippet)
+#   .\install.cmd -Client claude    (writes/merges into Claude Desktop config)
+#   .\install.cmd -Client cursor    (prints Cursor / VS Code MCP JSON snippet)
+#   .\install.cmd -Client print     (prints standalone MCP JSON snippet)
 
 param(
-    [ValidateSet("antigravity", "claude", "print")]
+    [ValidateSet("antigravity", "claude", "codex", "cursor", "print")]
     [string]$Client = "antigravity",
     [ValidateSet("lean", "full")]
     [string]$Profile = "lean"
@@ -17,22 +18,45 @@ $ErrorActionPreference = "Stop"
 $repoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $dest = Join-Path $env:USERPROFILE ".gemini\config\plugins\windows-desktop"
 
+function Test-PythonCandidate {
+    param([string]$ExePath, [string]$PrefixArg = "")
+    if (-not $ExePath) { return $null }
+    if ($ExePath -like "*\Microsoft\WindowsApps\*") { return $null }
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $probe = "import sys; print(sys.executable if sys.version_info >= (3, 10) else '')"
+        if ($PrefixArg) {
+            $lines = & $ExePath $PrefixArg "-c" $probe 2>$null
+        } else {
+            $lines = & $ExePath "-c" $probe 2>$null
+        }
+        $code = $LASTEXITCODE
+        $out = ($lines | Select-Object -First 1)
+        if ($code -eq 0 -and $out) {
+            $trimmed = ([string]$out).Trim()
+            if ($trimmed -and (Test-Path -LiteralPath $trimmed)) { return $trimmed }
+        }
+    } catch {} finally {
+        $ErrorActionPreference = $prev
+    }
+    return $null
+}
+
 function Resolve-RealPython {
-    # 1. Try 'python' on PATH, skipping the Microsoft Store App Execution Alias stub
-    $pyCmd = Get-Command python -ErrorAction SilentlyContinue
-    if ($pyCmd -and ($pyCmd.Source -notlike "*\Microsoft\WindowsApps\*")) {
-        try {
-            $exe = (& $pyCmd.Source -c "import sys; print(sys.executable)" 2>$null | Select-Object -First 1).Trim()
-            if ($LASTEXITCODE -eq 0 -and $exe -and (Test-Path $exe)) { return $exe }
-        } catch {}
+    # 1. Try 'python' and 'python3' on PATH (skipping Microsoft Store App Execution Alias stubs)
+    foreach ($cmdName in @("python", "python3")) {
+        $pyCmd = Get-Command $cmdName -ErrorAction SilentlyContinue
+        if ($pyCmd) {
+            $res = Test-PythonCandidate -ExePath $pyCmd.Source
+            if ($res) { return $res }
+        }
     }
     # 2. Try the Windows Python Launcher ('py -3')
     $pyLauncher = Get-Command py -ErrorAction SilentlyContinue
     if ($pyLauncher) {
-        try {
-            $exe = (& $pyLauncher.Source -3 -c "import sys; print(sys.executable)" 2>$null | Select-Object -First 1).Trim()
-            if ($LASTEXITCODE -eq 0 -and $exe -and (Test-Path $exe)) { return $exe }
-        } catch {}
+        $res = Test-PythonCandidate -ExePath $pyLauncher.Source -PrefixArg "-3"
+        if ($res) { return $res }
     }
     # 3. Probe standard Windows Python install directories (newest version first)
     $patterns = @(
@@ -41,15 +65,36 @@ function Resolve-RealPython {
         "C:\Program Files\Python3*\python.exe"
     )
     foreach ($pat in $patterns) {
-        $found = Get-Item -Path $pat -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
-        if ($found) { return $found.FullName }
+        $candidates = Get-Item -Path $pat -ErrorAction SilentlyContinue | Sort-Object FullName -Descending
+        foreach ($c in $candidates) {
+            $res = Test-PythonCandidate -ExePath $c.FullName
+            if ($res) { return $res }
+        }
     }
-    throw "Python 3.10+ not found (or only Microsoft Store stub detected). Install Python from https://python.org and re-run .\install.ps1."
+    throw "Python 3.10+ not found (or only Microsoft Store stub / Python <3.10 detected). Install Python 3.10+ from https://python.org and re-run .\install.cmd."
 }
 
 $pyExe = Resolve-RealPython
 
-if ($Client -eq "print") {
+if ($Client -eq "codex") {
+    $serverPath = Join-Path $repoRoot "server\windows_desktop_mcp.py"
+    Write-Host "=== Option 1: Add wdesk to Codex CLI in one command ==="
+    Write-Host "codex mcp add wdesk --env PYTHONIOENCODING=utf-8 --env PYTHONUNBUFFERED=1 --env WINDOWS_DESKTOP_MCP_PROFILE=$Profile -- `"$pyExe`" -u `"$serverPath`""
+    Write-Host ""
+    Write-Host "=== Option 2: Paste into ~/.codex/config.toml ==="
+    $escapedPy = $pyExe.Replace("\", "\\")
+    $escapedSrv = $serverPath.Replace("\", "\\")
+    Write-Host "[mcp_servers.wdesk]"
+    Write-Host "command = `"$escapedPy`""
+    Write-Host "args = [`"-u`", `"$escapedSrv`"]"
+    Write-Host "[mcp_servers.wdesk.env]"
+    Write-Host "PYTHONIOENCODING = `"utf-8`""
+    Write-Host "PYTHONUNBUFFERED = `"1`""
+    Write-Host "WINDOWS_DESKTOP_MCP_PROFILE = `"$Profile`""
+    exit 0
+}
+
+if ($Client -eq "print" -or $Client -eq "cursor") {
     $serverPath = Join-Path $repoRoot "server\windows_desktop_mcp.py"
     $snippet = @{
         mcpServers = @{
@@ -74,10 +119,27 @@ $prevEap = $ErrorActionPreference
 $ErrorActionPreference = "Continue"
 & $pyExe -c "import PIL" 2>$null | Out-Null
 $pilExit = $LASTEXITCODE
+$inVenvOut = (& $pyExe -c "import sys; print('1' if sys.prefix != sys.base_prefix else '0')" 2>$null | Select-Object -First 1)
+$inVenv = ($inVenvOut -and $inVenvOut.Trim() -eq "1")
 $ErrorActionPreference = $prevEap
 if ($pilExit -ne 0) {
     Write-Host "Installing Pillow..."
-    & $pyExe -m pip install --user -r (Join-Path $repoRoot "requirements.txt")
+    $reqPath = Join-Path $repoRoot "requirements.txt"
+    $prevEap2 = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    if ($inVenv) {
+        & $pyExe -m pip install -r $reqPath
+    } else {
+        & $pyExe -m pip install --user -r $reqPath
+        if ($LASTEXITCODE -ne 0) {
+            & $pyExe -m pip install -r $reqPath
+        }
+    }
+    $pipExit = $LASTEXITCODE
+    $ErrorActionPreference = $prevEap2
+    if ($pipExit -ne 0) {
+        throw "Failed to install Pillow via pip (exit code $pipExit). Check internet/proxy or run: `"$pyExe`" -m pip install Pillow"
+    }
 }
 
 if ($Client -eq "claude") {

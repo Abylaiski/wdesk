@@ -125,25 +125,33 @@ pip install .
 ### Antigravity plugin
 
 ```powershell
-.\install.ps1
+.\install.cmd
 ```
 
-Installs `Pillow` if missing, copies the full plugin bundle (including `uia_worker.ps1`, `ocr_worker.ps1`, `overlay.py`, subagent, skill, and rules) into `%USERPROFILE%\.gemini\config\plugins\windows-desktop\`, and writes `mcp_config.json`. Toggle `windows-desktop` in Antigravity Customizations to load it.
+*(Uses `install.cmd` to bypass Windows PowerShell `Restricted` ExecutionPolicy, auto-discovers real Python 3.10+ even if `python` on PATH is the Microsoft Store stub, installs `Pillow`, and writes the exact Python path + `lean` profile into `mcp_config.json`.)* Toggle `windows-desktop` in Antigravity Customizations to load it.
+
+### Codex CLI
+
+```powershell
+.\install.cmd -Client codex
+```
+
+Prints both a one-line `codex mcp add wdesk ...` command and the exact `~/.codex/config.toml` block with your resolved Python path (no Antigravity required).
 
 ### Claude Desktop
 
 ```powershell
-.\install.ps1 -Client claude
+.\install.cmd -Client claude
 ```
 
-Registers `windows-desktop-mcp` in `%APPDATA%\Claude\claude_desktop_config.json` (preserving any existing servers). Restart Claude Desktop afterward.
+Registers `windows-desktop-mcp` in `%APPDATA%\Claude\claude_desktop_config.json` (preserving existing servers, UTF-8 without BOM). Restart Claude Desktop afterward.
 
 ### Cursor, VS Code, or other MCP clients
 
-Print a ready-to-paste config block with your exact local path:
+Print a ready-to-paste config block with your exact resolved Python and server paths:
 
 ```powershell
-.\install.ps1 -Client print
+.\install.cmd -Client cursor
 ```
 
 Or add manually:
