@@ -9,8 +9,8 @@ Use this skill whenever the user wants you to control their Windows PC in real t
 
 ## Fast Perception & Control Loop
 
-1. **Delegate multi-step GUI workflows to `desktop` subagent on `Model: "flash"`**:
-   - Invoke `invoke_subagent(TypeName="desktop", Model="flash", Role="Windows Desktop Operator", Prompt=...)` for multi-step GUI tasks to keep turn latency low.
+1. **Fast Subagent Delegation (when supported by your host)**:
+   - In clients that support custom subagents (Antigravity, Claude Code, Cursor), delegate multi-step GUI workflows to the `desktop` subagent (e.g. on a fast model like `flash`/`haiku`) to keep turn latency low. Otherwise call the `desktop_*` MCP tools directly.
 2. **Text-First `desktop_batch` (`return_mode: "uia"`, default) + Delta Diffs**:
    - Uses single-pass `CacheRequest` (`TreeScope_Subtree`) to return `[1..N]` interactive elements + `snapshot_id` directly in JSON without image offload.
    - Pass `diff_only: true` on consecutive steps in the same window to return only `added`/`removed` elements (-50–70% tokens).

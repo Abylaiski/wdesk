@@ -11,7 +11,7 @@
 
 Native Windows 10/11 computer-use engine: **stdio MCP server** + **fast CLI (`wdesk`)** + **floating `Ctrl+Space` HUD**. Built directly on Win32 (`ctypes`), `.NET UIAutomationClient`, `Windows.Media.Ocr`, and GDI `BitBlt` with `Pillow` as the only external Python package and zero network code.
 
-Works with **Google Antigravity**, **Claude Desktop**, **Cursor**, **Claude Code**, **Codex**, **Gemini CLI**, or any local LLM.
+Works out-of-the-box with **Google Antigravity**, **Claude Code**, **Claude Desktop**, **Codex**, **Cursor**, **OpenCode**, **Windsurf**, or any MCP/CLI agent — **zero API keys required** (uses your host client's existing model & subscription).
 
 <p align="center">
   <img src="assets/demo.gif" alt="wdesk live demo: red control overlay, UIA highlight and circle annotations, batched Calculator clicks, and Unicode Notepad typing" width="820">
@@ -93,82 +93,57 @@ Run `python benchmarks/bench.py` on your own machine to reproduce.
 - Python 3.10+
 - `Pillow` (`pip install Pillow`) - the only external Python dependency
 
-## Quickstart
+## Quickstart (1-Line Install, Zero API Keys)
+
+Install the stable local runtime (`%LOCALAPPDATA%\wdesk`), add `wdesk` to `PATH`, and **auto-configure MCP + Skill + Subagent** for every detected AI client on your PC (Antigravity, Claude Code, Claude Desktop, Codex, Cursor, OpenCode, Windsurf):
+
+```powershell
+irm https://raw.githubusercontent.com/Abylaiski/wdesk/main/bootstrap.ps1 | iex
+```
+
+Or from a local clone:
 
 ```powershell
 git clone https://github.com/Abylaiski/wdesk.git
 cd wdesk
+.\install.cmd                   # Auto-detects & installs into all installed AI clients
 ```
 
-### CLI-first agents (Claude Code, Codex, Gemini CLI, or terminal)
-
-Prefer zero-context-bloat CLI calls over MCP tool schemas? Use `wdesk.cmd` (or `python cli/wdesk.py`). It auto-starts a warm loopback daemon (`windows_desktop_mcp.py --daemon`, authenticated with a per-session token) so UIA (~27 ms), local OCR (~10 ms), overlay, and `snapshot_id` refs stay hot across commands:
+Target a specific client explicitly if preferred:
 
 ```powershell
-.\wdesk.cmd hud                                         # Floating Ctrl+Space command bar (Spotlight / OpenSky style)
-.\wdesk.cmd do "click Save"                             # Instant zero-LLM local router (RU + EN, ~10-30 ms)
-.\wdesk.cmd macro save calc_42 '[{"op":"click_text","text":"7"},{"op":"click_text","text":"Multiply by"},{"op":"click_text","text":"6"},{"op":"click_text","text":"Equals"}]'
-.\wdesk.cmd macro run calc_42                           # Replay resilient UIA/OCR macro in 1 call
-.\wdesk.cmd windows
-.\wdesk.cmd observe
-.\wdesk.cmd annotate --text "Seven" --caption "UIA CacheRequest"
-.\wdesk.cmd batch --diff --dry-run '[{"op":"click_text","text":"7"}]'
-.\wdesk.cmd daemon stop
+.\install.cmd -Client antigravity    # ~/.gemini/config/plugins/windows-desktop
+.\install.cmd -Client claude-code    # ~/.claude.json + ~/.claude/skills + ~/.claude/agents/desktop.md
+.\install.cmd -Client claude         # %APPDATA%\Claude\claude_desktop_config.json
+.\install.cmd -Client codex          # ~/.codex/config.toml + ~/.agents/skills + ~/.codex/skills
+.\install.cmd -Client cursor         # ~/.cursor/mcp.json + ~/.cursor/skills + ~/.cursor/agents/desktop.md
+.\install.cmd -Client opencode       # ~/.config/opencode/opencode.json + ~/.config/opencode/skills
+.\install.cmd -Client windsurf       # ~/.codeium/windsurf/mcp_config.json
+.\install.cmd -Client print          # Print standalone MCP JSON without modifying files
 ```
 
-Or install globally as a Python CLI/MCP package (`wdesk` and `wdesk-mcp` commands):
+*(Uses `install.cmd` to bypass Windows PowerShell `Restricted` ExecutionPolicy, auto-discovers real Python 3.10+ even if `python` on PATH is the Microsoft Store stub, installs `Pillow`, enables the `lean` 6-tool profile, and ships built-in MCP `instructions` so even clients without skill folders behave identically to Antigravity.)*
+
+### CLI-first agents (terminal, scripts, or zero-MCP-schema usage)
+
+Prefer zero-context-bloat CLI calls over MCP tool schemas? Use `wdesk` (added to `PATH` by the installer, or `.\wdesk.cmd` / `python cli/wdesk.py`). It auto-starts a warm loopback daemon (`windows_desktop_mcp.py --daemon`, authenticated with a per-session token) so UIA (~27 ms), local OCR (~10 ms), overlay, and `snapshot_id` refs stay hot across commands:
+
+```powershell
+wdesk hud                                         # Floating Ctrl+Space command bar (zero-LLM local router)
+wdesk do "click Save"                             # Instant zero-LLM local router (RU + EN, ~10-30 ms)
+wdesk macro save calc_42 '[{"op":"click_text","text":"7"},{"op":"click_text","text":"Multiply by"},{"op":"click_text","text":"6"},{"op":"click_text","text":"Equals"}]'
+wdesk macro run calc_42                           # Replay resilient UIA/OCR macro in 1 call
+wdesk windows
+wdesk observe
+wdesk annotate --text "Seven" --caption "UIA CacheRequest"
+wdesk batch --diff --dry-run '[{"op":"click_text","text":"7"}]'
+wdesk daemon stop
+```
+
+Or install as a Python package (`wdesk` and `wdesk-mcp` commands):
 
 ```powershell
 pip install .
-```
-
-### Antigravity plugin
-
-```powershell
-.\install.cmd
-```
-
-*(Uses `install.cmd` to bypass Windows PowerShell `Restricted` ExecutionPolicy, auto-discovers real Python 3.10+ even if `python` on PATH is the Microsoft Store stub, installs `Pillow`, and writes the exact Python path + `lean` profile into `mcp_config.json`.)* Toggle `windows-desktop` in Antigravity Customizations to load it.
-
-### Codex CLI
-
-```powershell
-.\install.cmd -Client codex
-```
-
-Prints both a one-line `codex mcp add wdesk ...` command and the exact `~/.codex/config.toml` block with your resolved Python path (no Antigravity required).
-
-### Claude Desktop
-
-```powershell
-.\install.cmd -Client claude
-```
-
-Registers `windows-desktop-mcp` in `%APPDATA%\Claude\claude_desktop_config.json` (preserving existing servers, UTF-8 without BOM). Restart Claude Desktop afterward.
-
-### Cursor, VS Code, or other MCP clients
-
-Print a ready-to-paste config block with your exact resolved Python and server paths:
-
-```powershell
-.\install.cmd -Client cursor
-```
-
-Or add manually:
-
-```json
-{
-  "mcpServers": {
-    "windows-desktop-mcp": {
-      "command": "python",
-      "args": ["-u", "C:\\path\\to\\windows-desktop-mcp\\server\\windows_desktop_mcp.py"],
-      "env": {
-        "PYTHONIOENCODING": "utf-8",
-        "PYTHONUNBUFFERED": "1"
-      }
-    }
-  }
-}
 ```
 
 ## Tools (20 total; 6 in `lean` profile)
