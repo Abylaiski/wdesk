@@ -363,10 +363,6 @@ if (-not $NoPath) {
     Add-ToUserPath -Dir $runtimeDir
 }
 
-# Always install the universal Agent Skill (~/.agents/skills/windows-desktop)
-$universalSkillsDir = Join-Path $env:USERPROFILE ".agents\skills"
-Copy-SkillTo -SkillRoot $universalSkillsDir
-
 # Determine target clients
 $targets = New-Object System.Collections.Generic.List[string]
 if ($Client -eq "all") {
@@ -385,6 +381,19 @@ if ($Client -eq "all") {
     $targets.Add("claude-desktop")
 } else {
     $targets.Add($Client)
+}
+
+# Only write ~/.agents/skills/windows-desktop when Antigravity plugin is NOT installed
+# (Antigravity loads both ~/.gemini/config/plugins/* and ~/.agents/skills/*, which causes duplicate /windows-desktop).
+$universalSkillsDir = Join-Path $env:USERPROFILE ".agents\skills"
+$universalSkillCopy = Join-Path $universalSkillsDir "windows-desktop"
+$hasAntigravity = ($targets.Contains("antigravity")) -or (Test-Path (Join-Path $env:USERPROFILE ".gemini\config\plugins\windows-desktop"))
+if ($hasAntigravity) {
+    if (Test-Path -LiteralPath $universalSkillCopy) {
+        Remove-Item -LiteralPath $universalSkillCopy -Recurse -Force -ErrorAction SilentlyContinue
+    }
+} else {
+    Copy-SkillTo -SkillRoot $universalSkillsDir
 }
 
 $installed = New-Object System.Collections.Generic.List[string]
@@ -414,7 +423,7 @@ foreach ($t in $targets) {
             $codexCfg = Join-Path $env:USERPROFILE ".codex\config.toml"
             Upsert-CodexToml -ConfigPath $codexCfg -PyExe $pyExe -ServerPath $runtimeServer -ProfileName $Profile
             Copy-SkillTo -SkillRoot (Join-Path $env:USERPROFILE ".codex\skills")
-            $installed.Add("Codex ($codexCfg + ~/.agents/skills + ~/.codex/skills)")
+            $installed.Add("Codex ($codexCfg + ~/.codex/skills)")
         }
         "cursor" {
             $cursorCfg = Join-Path $env:USERPROFILE ".cursor\mcp.json"
@@ -440,7 +449,9 @@ foreach ($t in $targets) {
 Write-Host ""
 Write-Host "=== wdesk installation complete (profile: $Profile, zero API keys required) ==="
 Write-Host "Runtime:         $runtimeDir"
-Write-Host "Universal Skill: $universalSkillsDir\windows-desktop"
+if (-not $hasAntigravity) {
+    Write-Host "Universal Skill: $universalSkillCopy"
+}
 if ($installed.Count -gt 0) {
     Write-Host "Configured clients:"
     foreach ($item in $installed) {

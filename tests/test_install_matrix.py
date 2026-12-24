@@ -129,10 +129,10 @@ class WdeskInstallMatrixSimulationTests(unittest.TestCase):
                 )
                 self.assertEqual(r.returncode, 0, f"Run {run_idx + 1} failed: {r.stderr}\n{r.stdout}")
 
-            # 1) Stable local runtime + universal skill
+            # 1) Stable local runtime + no duplicate ~/.agents/skills copy when Antigravity is present
             runtime_srv = os.path.join(fake_local, "wdesk", "server", "windows_desktop_mcp.py")
             self.assertTrue(os.path.isfile(runtime_srv))
-            self.assertTrue(os.path.isfile(os.path.join(fake_home, ".agents", "skills", "windows-desktop", "SKILL.md")))
+            self.assertFalse(os.path.exists(os.path.join(fake_home, ".agents", "skills", "windows-desktop")))
 
             # 2) Antigravity
             ag_cfg = os.path.join(fake_home, ".gemini", "config", "plugins", "windows-desktop", "mcp_config.json")
