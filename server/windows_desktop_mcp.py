@@ -953,6 +953,7 @@ class DesktopState:
         self.snapshot_hwnd: int = 0
         self.last_agent_cursor: tuple[int, int] | None = None
         self.last_send_input_blocked: bool = False
+        self.fast_mode: bool = False
 
     def next_snapshot(self, hwnd: int = 0) -> int:
         self.snapshot_id += 1
@@ -1330,23 +1331,35 @@ def _do_click_screen(sx: int, sy: int, button: str = "left", clicks: int = 1, la
     down_flag, up_flag = btn_map.get(btn, btn_map["left"])
     if label:
         OVERLAY.status(f"Click {label}")
-    _glide_cursor(sx, sy, duration_ms=200)
-    time.sleep(0.03)
+    _glide_cursor(sx, sy, duration_ms=0 if STATE.fast_mode else 160)
+    if not STATE.fast_mode:
+        time.sleep(0.015)
     before_hwnd = int(user32.GetForegroundWindow() or 0)
     before_patch = _sample_patch(sx, sy)
     OVERLAY.pulse(sx, sy)
     for i in range(clicks):
         _send_inputs([_mouse_event(down_flag), _mouse_event(up_flag)])
         if i + 1 < clicks:
-            time.sleep(0.06)
-    time.sleep(0.1)
-    after_hwnd = int(user32.GetForegroundWindow() or 0)
-    changed = after_hwnd != before_hwnd
-    if not changed and before_patch is not None:
-        after_patch = _sample_patch(sx, sy)
-        if after_patch is not None and len(after_patch) == len(before_patch):
-            diff = sum(abs(a - b) for a, b in zip(before_patch, after_patch)) / float(len(before_patch))
-            changed = diff > 2.2
+            time.sleep(0.05)
+    # Adaptive verification: exit as soon as foreground window or click patch changes (up to 90ms)
+    changed = False
+    deadline = time.monotonic() + (0.06 if STATE.fast_mode else 0.10)
+    while True:
+        _check_user_takeover(None, check_mouse=False)
+        after_hwnd = int(user32.GetForegroundWindow() or 0)
+        if after_hwnd != before_hwnd:
+            changed = True
+            break
+        if before_patch is not None:
+            after_patch = _sample_patch(sx, sy)
+            if after_patch is not None and len(after_patch) == len(before_patch):
+                diff = sum(abs(a - b) for a, b in zip(before_patch, after_patch)) / float(len(before_patch))
+                if diff > 2.2:
+                    changed = True
+                    break
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.015)
     res: dict[str, Any] = {"op": "click", "screen_pos": [sx, sy], "button": btn, "clicks": clicks, "changed": changed}
     if STATE.last_send_input_blocked:
         res["blocked_by_uipi"] = True
@@ -1579,8 +1592,9 @@ def _build_ocr_snapshot(
     else:
         img = ImageGrab.grab(bbox=(mx, my, mx + mw, my + mh), all_screens=True)
 
-    ocr_img_path = os.path.join(STATE.temp_dir, f"ocr_{time.time_ns()}.png")
-    img.convert("RGB").save(ocr_img_path, format="PNG")
+    # Uncompressed BMP avoids zlib PNG encode/decode overhead on both Python and WinRT BitmapDecoder
+    ocr_img_path = os.path.join(STATE.temp_dir, f"ocr_{time.time_ns()}.bmp")
+    img.convert("RGB").save(ocr_img_path, format="BMP")
     try:
         ocr_res = OCR.recognize(ocr_img_path, origin_x=ox, origin_y=oy, filter_text=filter_text, max_items=max_items)
     finally:
@@ -1827,7 +1841,7 @@ def _capture_screenshot(
     if max_width > 0 and img.width > max_width:
         ratio = max_width / float(img.width)
         new_h = max(1, int(round(img.height * ratio)))
-        img = img.resize((max_width, new_h), Image.Resampling.LANCZOS)
+        img = img.resize((max_width, new_h), Image.Resampling.BILINEAR)
 
     STATE.origin_x = origin_x
     STATE.origin_y = origin_y
@@ -2737,6 +2751,7 @@ def _handle_tool_call_unlocked(name: str, args: dict[str, Any]) -> list[dict[str
         halt_on_popup = bool(args.get("halt_on_popup", True))
         dry_run = bool(args.get("dry_run", False))
         diff_only = bool(args.get("diff_only", False))
+        STATE.fast_mode = bool(args.get("fast", False))
         if not dry_run:
             RAWINPUT.ensure_started()
             RAWINPUT.reset_window()
@@ -2749,7 +2764,7 @@ def _handle_tool_call_unlocked(name: str, args: dict[str, Any]) -> list[dict[str
         STATE.last_agent_cursor = None
         INPUT_OPS = {
             "click_ref", "type_ref", "invoke_ref", "set_value_ref", "toggle_ref",
-            "click_text", "click", "move", "drag", "scroll", "type", "key",
+            "click_text", "click_menu_path", "click", "move", "drag", "scroll", "type", "key",
         }
 
         try:
@@ -2888,6 +2903,17 @@ def _handle_tool_call_unlocked(name: str, args: dict[str, Any]) -> list[dict[str
                             int(act.get("hwnd", 0)),
                         )
                     )
+                elif op == "click_menu_path":
+                    menu_items = [str(x) for x in (act.get("items") or []) if str(x).strip()]
+                    if not menu_items:
+                        raise ValueError("click_menu_path requires non-empty 'items' list")
+                    step_results = []
+                    for m_idx, m_label in enumerate(menu_items):
+                        mr = _click_by_text(m_label, "left", 1, int(act.get("hwnd", 0)))
+                        step_results.append(mr)
+                        if m_idx + 1 < len(menu_items):
+                            time.sleep(0.18 if not STATE.fast_mode else 0.12)
+                    results.append({"op": "click_menu_path", "items": menu_items, "steps": step_results})
                 elif op == "click":
                     results.append(
                         _do_click(
@@ -3022,6 +3048,8 @@ def _handle_tool_call_unlocked(name: str, args: dict[str, Any]) -> list[dict[str
                     "steps": results,
                 }, ensure_ascii=False),
             }]
+        finally:
+            STATE.fast_mode = False
 
         if not bool(args.get("keep_overlay", True)) or batch_status in ("halted_popup", "refused", "unverified"):
             OVERLAY.hide()

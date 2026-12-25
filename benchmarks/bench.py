@@ -86,14 +86,14 @@ def main() -> None:
     results.append(("Warm UIA `CacheRequest` query", med, mn, "Persistent PowerShell worker (`uia_worker.ps1`)"))
 
     with tempfile.TemporaryDirectory() as tmp:
-        img_path = os.path.join(tmp, "bench_ocr.png")
+        img_path = os.path.join(tmp, "bench_ocr.bmp")
         img = Image.new("RGB", (640, 200), color=(255, 255, 255))
         draw = ImageDraw.Draw(img)
         draw.text((20, 30), "SETTINGS  NETWORK  PROXY  SAVE CHANGES", fill=(0, 0, 0))
         img = img.resize((1280, 400), Image.Resampling.NEAREST)
-        img.save(img_path, format="PNG")
+        img.save(img_path, format="BMP")
         med, mn = _bench(lambda: mcp.OCR.recognize(img_path), runs=6, warmup=2)
-        results.append(("Warm local OCR (`Windows.Media.Ocr`)", med, mn, "1280x400 PNG, zero pip deps"))
+        results.append(("Warm local OCR (`Windows.Media.Ocr` BMP)", med, mn, "1280x400 uncompressed BMP, zero pip deps"))
 
     med, mn = _bench_mcp_stdio(runs=25)
     results.append(("MCP stdio JSON-RPC `ping` round-trip", med, mn, "Pure stdlib stdio transport"))
