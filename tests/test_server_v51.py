@@ -59,6 +59,23 @@ class DesktopMcpV51Tests(unittest.TestCase):
             self.assertFalse(p_scroll["ok"])
             self.assertEqual(p_scroll["status"], "refused")
 
+    def test_drag_uses_sendinput_move_and_updates_last_agent_cursor(self):
+        moves = []
+        sent = []
+        with mock.patch.object(mcp, "_glide_cursor"), \
+             mock.patch.object(mcp, "_move_mouse_abs", side_effect=lambda x, y: moves.append((x, y))), \
+             mock.patch.object(mcp, "_send_inputs", side_effect=lambda inps: sent.extend(inps)), \
+             mock.patch.object(mcp, "_check_user_takeover"), \
+             mock.patch.object(mcp.OVERLAY, "status"), \
+             mock.patch.object(mcp.time, "sleep"):
+            res = mcp._do_drag(100, 200, 300, 400, duration_ms=150, coord_space="screen")
+        self.assertEqual(res["from"], [100, 200])
+        self.assertEqual(res["to"], [300, 400])
+        self.assertGreaterEqual(len(moves), 12)
+        self.assertEqual(moves[-1], (300, 400))
+        self.assertEqual(mcp.STATE.last_agent_cursor, (300, 400))
+        self.assertGreaterEqual(len(sent), 2)
+
     def test_instant_esc_abort_in_type_scroll_drag_and_wait_idle(self):
         with mock.patch.object(mcp, "_is_escape_pressed", return_value=True):
             with self.assertRaises(mcp.UserAbortError):

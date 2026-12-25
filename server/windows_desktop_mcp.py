@@ -1729,18 +1729,31 @@ def _do_drag(
         else (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP)
     )
     OVERLAY.status("Dragging")
-    duration = max(0.05, int(duration_ms) / 1000.0)
-    steps = max(10, int(duration / 0.015))
+    duration = max(0.08, int(duration_ms) / 1000.0)
+    steps = max(12, int(duration / 0.015))
     _glide_cursor(x1, y1, duration_ms=40)
     _send_inputs([_mouse_event(down_flag)])
+    time.sleep(0.05)  # Allow WinUI/XAML drag threshold & press state to register
+    last_pos = (x1, y1)
     try:
         for i in range(1, steps + 1):
-            _check_user_takeover(None, check_mouse=False)
+            _check_user_takeover(last_pos, check_mouse=False)
             t = i / float(steps)
-            user32.SetCursorPos(int(round(x1 + (x2 - x1) * t)), int(round(y1 + (y2 - y1) * t)))
+            e = 3 * t * t - 2 * t * t * t
+            nx = int(round(x1 + (x2 - x1) * e))
+            ny = int(round(y1 + (y2 - y1) * e))
+            _move_mouse_abs(nx, ny)
+            last_pos = (nx, ny)
+            STATE.last_agent_cursor = last_pos
             time.sleep(duration / steps)
+        # Exact landing & short hover hold so drop targets (Start Menu folders, Explorer) activate
+        _move_mouse_abs(x2, y2)
+        last_pos = (x2, y2)
+        STATE.last_agent_cursor = last_pos
+        time.sleep(0.12)
     finally:
         _send_inputs([_mouse_event(up_flag)])
+        STATE.last_agent_cursor = last_pos
     return {"op": "drag", "from": [x1, y1], "to": [x2, y2]}
 
 
