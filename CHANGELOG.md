@@ -2,6 +2,21 @@
 
 All notable changes to `wdesk` are documented here.
 
+## [6.3.0] - 2026-12-28
+### Added
+- **Universal Zero-API Auto-Installer (`install.ps1` + `bootstrap.ps1`)**: One-line zero-clone Windows installer (`irm https://raw.githubusercontent.com/Abylaiski/wdesk/main/bootstrap.ps1 | iex`) that installs a stable `%LOCALAPPDATA%\wdesk` runtime, adds `wdesk` to `PATH`, and auto-configures **Antigravity, Claude Code, Claude Desktop, Codex, Cursor, OpenCode, and Windsurf** with MCP + Skills + portable subagents.
+- **Built-in MCP `instructions`**: Returned in `initialize` so every MCP client inherits Text-First UIA/OCR, `desktop_annotate`, and prompt-injection guardrails automatically.
+- **Ancestor Electron/IDE Host PID UIA Guard**: Pure-Win32 `CreateToolhelp32Snapshot` parent-chain check skips cross-process UIA traversal on the launching Electron/IDE host (`host_self_excluded`) to prevent stdio self-deadlocks (zero `psutil`).
+- **`zoom_region` in `desktop_observe`**: Native-resolution cropped inspection for dense UIs with accurate coordinate mapping and OCR refs.
+- **Chromium/Electron Text-Run Merging (`uia_worker.ps1`)**: `Merge-AdjacentTextRuns` merges fragmented same-line `Text` spans into compact lines.
+- **`elements_complete: bool`**, **`fast: true` batch mode**, **`click_menu_path` op**, and **Antigravity Marketplace square vector logo (`assets/logo.svg`)**.
+
+### Performance & Fixes
+- **Batched `SendInput` Unicode Typing**: `interval_ms=2` default (9x faster) and 32-char chunked single-syscall batches in `fast_mode` (up to 60x faster).
+- **Reliable `drag` (`SendInput` pipeline)**: Replaced `SetCursorPos` with `_move_mouse_abs`, updated `STATE.last_agent_cursor` (fixes false `aborted_by_user`), and added WinUI/Start Menu press & drop holds (`50 ms` / `120 ms`).
+- **Faster Perception & Waits**: `BILINEAR` screenshot downscale (`-21%`), uncompressed BMP OCR handoff (`-46%` end-to-end on real 1440p frames), `IncludeWords=$false` default in `uia_worker.ps1`, adaptive `BitBlt` click verification, `60 ms` `wait_window` polling, and `BitBlt` `wait_idle`.
+- **50/50 Passing Tests & Python 3.10–3.12 Windows CI**: Added `test_v63_perf.py`, `test_install_matrix.py`, and Python 3.10 `tomllib` fallback.
+
 ## [6.2.0] - 2026-12-22
 ### Added
 - **Lean MCP Profile (`WINDOWS_DESKTOP_MCP_PROFILE=lean`)**: Exposes only the 6 core tools (`desktop_batch`, `desktop_observe`, `desktop_annotate`, `desktop_confirm`, `desktop_list_windows`, `desktop_overlay`), cutting MCP schema context overhead by >50% while keeping full functionality through `desktop_batch` and `wdesk` CLI. Defaulted to `lean` in `install.ps1` and root `mcp_config.json`.
