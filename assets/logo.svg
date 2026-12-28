@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+  <!-- Clean high-contrast transparent square logo for wdesk (Windows Desktop Control) -->
+  <defs>
+    <linearGradient id="bg" x1="16" y1="16" x2="112" y2="112" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3B82F6"/>
+      <stop offset="100%" stop-color="#1D4ED8"/>
+    </linearGradient>
+    <linearGradient id="pane" x1="34" y1="34" x2="94" y2="94" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.98"/>
+      <stop offset="100%" stop-color="#DBEAFE" stop-opacity="0.94"/>
+    </linearGradient>
+  </defs>
+  <!-- Rounded frame with ~10% baked-in margin -->
+  <rect x="14" y="14" width="100" height="100" rx="24" fill="url(#bg)"/>
+  <!-- Subtle 4-pane Windows desktop grid -->
+  <rect x="33" y="33" width="27" height="27" rx="6" fill="url(#pane)"/>
+  <rect x="68" y="33" width="27" height="27" rx="6" fill="url(#pane)" opacity="0.88"/>
+  <rect x="33" y="68" width="27" height="27" rx="6" fill="url(#pane)" opacity="0.88"/>
+  <!-- Highlighted cursor arrow in bottom-right quadrant -->
+  <path d="M68 65 L97 79 L83 83 L79 97 Z" fill="#0F172A" stroke="#FFFFFF" stroke-width="3.5" stroke-linejoin="round"/>
+</svg>

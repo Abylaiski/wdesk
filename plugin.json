@@ -3,6 +3,7 @@
     "displayName":  "Windows Desktop Control",
     "version":  "6.2.0",
     "description":  "Local Windows desktop control plugin for Antigravity: cached UIA + Windows.Media.Ocr perception cascade, scan-code SendInput, batched actions with snapshot/popup/Esc guards, and click-through visual annotations.",
+    "logo":  "assets/logo.svg",
     "author":  {
                    "name":  "Abylai B.",
                    "url":  "https://github.com/Abylaiski"
