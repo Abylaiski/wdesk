@@ -1,3 +1,7 @@
+<p align="left">
+  <img src="assets/logo.svg" alt="wdesk logo" width="64" height="64">
+</p>
+
 # wdesk
 
 ### 27 ms cached UIA. 10 ms local OCR. 6-tool lean MCP (-47% schema) + zero-LLM CLI. 3-layer injection guard.
@@ -5,7 +9,7 @@
 [![CI](https://github.com/Abylaiski/wdesk/actions/workflows/ci.yml/badge.svg)](https://github.com/Abylaiski/wdesk/actions/workflows/ci.yml)
 [![Windows](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6)](https://github.com/Abylaiski/wdesk)
 [![Python](https://img.shields.io/badge/python-3.10%2B-3776AB)](https://www.python.org/)
-[![Tests](https://img.shields.io/badge/tests-38%20passed-22c55e)](tests)
+[![Tests](https://img.shields.io/badge/tests-43%20passed-22c55e)](tests)
 [![Deps](https://img.shields.io/badge/deps-Pillow%20only-f59e0b)](requirements.txt)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
@@ -80,10 +84,10 @@ Measured locally via `python benchmarks/bench.py` on Windows 11 (`10.0.26300`), 
 | Operation | Median (ms) | Best (ms) | Notes |
 |---|---:|---:|---|
 | Window enumeration (`EnumWindows`) | 0.4 | 0.4 | Visible top-level windows + process names |
-| Click-patch capture (`BitBlt` 64x64) | 5.5 | 4.6 | Click-change verification (5x faster than `ImageGrab`) |
-| Warm local OCR (`Windows.Media.Ocr`) | 10.2 | 9.7 | 1280x400 PNG, zero external OCR packages |
-| Warm UIA `CacheRequest` query | 27.3 | 26.2 | Persistent PowerShell worker (`uia_worker.ps1`) |
-| Full-screen JPEG (`1280px` resize + encode) | 61.2 | 59.8 | Downscaled from 2560x1440 |
+| Click-patch capture (`BitBlt` 64x64) | 5.5 | 4.9 | Click-change verification (5x faster than `ImageGrab`) |
+| Warm local OCR (`Windows.Media.Ocr` BMP) | 13.2 | 11.9 | 1280x400 uncompressed BMP; full 1440p save+OCR: `279.3 → 151.1 ms` (**-46%**) |
+| Warm UIA `CacheRequest` query | 44.3 | 42.6 | Persistent PowerShell worker (`uia_worker.ps1`) |
+| Full-screen JPEG (`1280px` resize + encode) | 55.7 | 53.6 | `BILINEAR` downscale from 2560x1440 (**-21%** vs `LANCZOS`) |
 
 Run `python benchmarks/bench.py` on your own machine to reproduce.
 

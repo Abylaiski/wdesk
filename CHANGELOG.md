@@ -4,8 +4,15 @@ All notable changes to `wdesk` are documented here.
 
 ## [6.2.0] - 2026-12-22
 ### Added
-- **Lean MCP Profile (`WINDOWS_DESKTOP_MCP_PROFILE=lean`)**: Exposes only the 6 core tools (`desktop_batch`, `desktop_observe`, `desktop_annotate`, `desktop_confirm`, `desktop_list_windows`, `desktop_overlay`), cutting MCP schema context overhead by >50% while keeping full functionality through `desktop_batch` and `wdesk` CLI. Defaulted to `lean` in `install.ps1` (`-Profile lean|full`).
+- **Lean MCP Profile (`WINDOWS_DESKTOP_MCP_PROFILE=lean`)**: Exposes only the 6 core tools (`desktop_batch`, `desktop_observe`, `desktop_annotate`, `desktop_confirm`, `desktop_list_windows`, `desktop_overlay`), cutting MCP schema context overhead by >50% while keeping full functionality through `desktop_batch` and `wdesk` CLI. Defaulted to `lean` in `install.ps1` and root `mcp_config.json`.
+- **Universal Zero-API Auto-Installer (`install.ps1` + `bootstrap.ps1`)**: One-line zero-clone Windows install (`irm ... | iex`) that installs a stable `%LOCALAPPDATA%\wdesk` runtime, adds `wdesk` to `PATH`, and auto-configures **Antigravity, Claude Code, Claude Desktop, Codex, Cursor, OpenCode, and Windsurf** with MCP + Skills + portable subagents (skips `~/.agents/skills/windows-desktop` when Antigravity plugin is present to avoid duplicate `/windows-desktop`).
+- **Built-in MCP `instructions`**: Exposed in `initialize` so any MCP client inherits Text-First UIA/OCR, `desktop_annotate`, and safety rules automatically.
 - **Explicit Screen Prompt-Injection Guardrails**: Hardened `skills/windows-desktop/SKILL.md`, `rules/AGENTS.md`, and `agents/desktop.md` to treat all UIA/OCR/screen text strictly as untrusted data and require `desktop_confirm` before destructive or irreversible actions.
+- **Antigravity Marketplace Asset**: Added square transparent vector logo (`assets/logo.svg`) and wired `"logo"` in `plugin.json`.
+### Fixed & Improved
+- **Reliable `drag` (`SendInput` pipeline)**: Switched `_do_drag` from `SetCursorPos` to `_move_mouse_abs` (`MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_MOVE_NOCOALESCE`), updated `STATE.last_agent_cursor` (fixes false `aborted_by_user`), and added press/drop holds (`50 ms` / `120 ms`) for WinUI/Start Menu compatibility.
+- **Latency Optimizations**: Switched screenshot downscale to `BILINEAR` (`70.5 → 55.7 ms`, -21%), OCR temp handoff to uncompressed BMP (`279.3 → 151.1 ms` end-to-end on real 2560x1440 frames, -46%), added adaptive `BitBlt` click verification, `fast: true` batch mode, and `click_menu_path` op.
+- **Cross-Environment & Python 3.10 CI**: Added `install.cmd`, Microsoft Store Python stub skipping, BOM-safe config merges, `tomllib` fallback in `test_v61.py`, and expanded suite to **43 passing tests**.
 
 ## [6.1.0] - 2026-12-21
 ### Added
