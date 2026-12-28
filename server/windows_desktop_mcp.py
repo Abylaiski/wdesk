@@ -1096,6 +1096,84 @@ def _get_window_process(hwnd: int) -> str:
         kernel32.CloseHandle(hproc)
 
 
+# ---------------------------------------------------------------------------
+# Ancestor Electron/IDE Host PID Guard (prevents stdio UIA self-deadlock)
+# ---------------------------------------------------------------------------
+_SELF_HOST_ELECTRON_PROCS = {
+    "antigravity.exe",
+    "code.exe",
+    "code - insiders.exe",
+    "cursor.exe",
+    "claude.exe",
+    "windsurf.exe",
+    "electron.exe",
+    "opencode.exe",
+}
+_ANCESTOR_HOST_PIDS_CACHE: set[int] | None = None
+
+
+class _PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wintypes.DWORD),
+        ("cntUsage", wintypes.DWORD),
+        ("th32ProcessID", wintypes.DWORD),
+        ("th32DefaultHeapID", ctypes.c_size_t),
+        ("th32ModuleID", wintypes.DWORD),
+        ("cntThreads", wintypes.DWORD),
+        ("th32ParentProcessID", wintypes.DWORD),
+        ("pcPriClassBase", ctypes.c_long),
+        ("dwFlags", wintypes.DWORD),
+        ("szExeFile", ctypes.c_wchar * 260),
+    ]
+
+
+def _get_ancestor_host_pids() -> set[int]:
+    """Walk parent PID chain via Win32 Toolhelp32 (zero psutil) to detect launching Electron/IDE host PIDs."""
+    global _ANCESTOR_HOST_PIDS_CACHE
+    if _ANCESTOR_HOST_PIDS_CACHE is not None:
+        return _ANCESTOR_HOST_PIDS_CACHE
+    host_pids: set[int] = set()
+    try:
+        TH32CS_SNAPPROCESS = 0x00000002
+        snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+        if snap and snap != -1:
+            try:
+                pe = _PROCESSENTRY32W()
+                pe.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+                parent_map: dict[int, tuple[int, str]] = {}
+                if kernel32.Process32FirstW(snap, ctypes.byref(pe)):
+                    while True:
+                        parent_map[int(pe.th32ProcessID)] = (int(pe.th32ParentProcessID), str(pe.szExeFile).lower())
+                        if not kernel32.Process32NextW(snap, ctypes.byref(pe)):
+                            break
+                cur = os.getpid()
+                seen: set[int] = set()
+                while cur and cur not in seen and cur in parent_map:
+                    seen.add(cur)
+                    ppid, exe = parent_map[cur]
+                    if cur != os.getpid() and exe in _SELF_HOST_ELECTRON_PROCS:
+                        host_pids.add(cur)
+                    cur = ppid
+            finally:
+                kernel32.CloseHandle(snap)
+    except Exception:
+        pass
+    _ANCESTOR_HOST_PIDS_CACHE = host_pids
+    return host_pids
+
+
+def _is_self_host_hwnd(hwnd: int) -> bool:
+    """Return True if hwnd belongs to our own launching Electron/IDE host process."""
+    if not hwnd or os.environ.get("WINDOWS_DESKTOP_ALLOW_SELF_HOST_UIA", "").strip() == "1":
+        return False
+    host_pids = _get_ancestor_host_pids()
+    if not host_pids:
+        return False
+    pid = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(int(hwnd), ctypes.byref(pid))
+    return int(pid.value) in host_pids
+
+
 def _get_active_window_info() -> dict[str, Any]:
     hwnd = user32.GetForegroundWindow()
     if not hwnd:
@@ -1469,19 +1547,10 @@ def _build_uia_snapshot(
 ) -> dict[str, Any]:
     """Fast Text-First UIA observation (NO screenshot image offload -> eliminates 2nd LLM read_file turn!)."""
     target_hwnd = int(hwnd or 0) or int(user32.GetForegroundWindow() or 0)
-    uia_res = UIA.query(
-        {
-            "op": "tree",
-            "hwnd": int(hwnd),
-            "filter": str(filter_text or ""),
-            "max_nodes": max(1, min(150, int(max_elements))),
-            "max_depth": 10,
-            "interactive_only": True,
-        }
-    )
-    if int(uia_res.get("content_count", 0)) < 5 and target_hwnd:
-        _wake_chromium_uia(target_hwnd)
-        uia_retry = UIA.query(
+    if _is_self_host_hwnd(target_hwnd):
+        uia_res: dict[str, Any] = {"mode": "host_self_excluded", "content_count": 0, "nodes": []}
+    else:
+        uia_res = UIA.query(
             {
                 "op": "tree",
                 "hwnd": int(hwnd),
@@ -1491,8 +1560,20 @@ def _build_uia_snapshot(
                 "interactive_only": True,
             }
         )
-        if int(uia_retry.get("content_count", 0)) > int(uia_res.get("content_count", 0)):
-            uia_res = uia_retry
+        if int(uia_res.get("content_count", 0)) < 5 and target_hwnd:
+            _wake_chromium_uia(target_hwnd)
+            uia_retry = UIA.query(
+                {
+                    "op": "tree",
+                    "hwnd": int(hwnd),
+                    "filter": str(filter_text or ""),
+                    "max_nodes": max(1, min(150, int(max_elements))),
+                    "max_depth": 10,
+                    "interactive_only": True,
+                }
+            )
+            if int(uia_retry.get("content_count", 0)) > int(uia_res.get("content_count", 0)):
+                uia_res = uia_retry
     raw_nodes = uia_res.get("nodes") or []
     if isinstance(raw_nodes, dict):
         raw_nodes = [raw_nodes]
@@ -1911,22 +1992,44 @@ def _observe_desktop(
     max_elements: int = 90,
     filter_text: str = "",
     annotate: bool = True,
+    zoom_region: list[float] | None = None,
+    coord_space: str = "image",
 ) -> tuple[dict[str, Any], str]:
-    """Capture Set-of-Mark observation: UIA interactive elements [1..N] + annotated screenshot."""
+    """Capture Set-of-Mark observation: UIA interactive elements [1..N] + annotated screenshot (or native-res zoom_region)."""
     target_hwnd = int(hwnd or 0) or int(user32.GetForegroundWindow() or 0)
-    uia_res = UIA.query(
-        {
-            "op": "tree",
-            "hwnd": int(hwnd),
-            "filter": str(filter_text or ""),
-            "max_nodes": max(1, min(150, int(max_elements))),
-            "max_depth": 10,
-            "interactive_only": True,
-        }
-    )
-    if int(uia_res.get("content_count", 0)) < 5 and target_hwnd:
-        _wake_chromium_uia(target_hwnd)
-        uia_retry = UIA.query(
+
+    # High-detail zoomed region mode (Anthropic enable_zoom pattern: full native pixels for dense UIs)
+    if zoom_region and len(zoom_region) == 4:
+        zx1, zy1 = STATE.to_screen_coords(float(zoom_region[0]), float(zoom_region[1]), coord_space)
+        zx2, zy2 = STATE.to_screen_coords(float(zoom_region[2]), float(zoom_region[3]), coord_space)
+        rx1, rx2 = min(zx1, zx2), max(zx1, zx2)
+        ry1, ry2 = min(zy1, zy2), max(zy1, zy2)
+        if rx2 - rx1 >= 16 and ry2 - ry1 >= 16:
+            ocr_snap = _build_ocr_snapshot(
+                region=[rx1, ry1, rx2, ry2],
+                filter_text=filter_text,
+                max_items=max_elements,
+                active_window_only=False,
+                mutate_state=True,
+            )
+            meta, b64 = _capture_screenshot(
+                region=[rx1, ry1, rx2, ry2],
+                max_width=1280,
+                quality=88,
+                grid=False,
+                som_refs=STATE.refs if annotate else None,
+            )
+            meta["snapshot_id"] = ocr_snap["snapshot_id"]
+            meta["perception"] = "zoom_ocr"
+            meta["zoom_region_screen"] = [rx1, ry1, rx2, ry2]
+            meta["elements_count"] = ocr_snap["elements_count"]
+            meta["elements"] = ocr_snap["elements"]
+            return meta, b64
+
+    if _is_self_host_hwnd(target_hwnd):
+        uia_res: dict[str, Any] = {"mode": "host_self_excluded", "content_count": 0, "nodes": []}
+    else:
+        uia_res = UIA.query(
             {
                 "op": "tree",
                 "hwnd": int(hwnd),
@@ -1936,8 +2039,20 @@ def _observe_desktop(
                 "interactive_only": True,
             }
         )
-        if int(uia_retry.get("content_count", 0)) > int(uia_res.get("content_count", 0)):
-            uia_res = uia_retry
+        if int(uia_res.get("content_count", 0)) < 5 and target_hwnd:
+            _wake_chromium_uia(target_hwnd)
+            uia_retry = UIA.query(
+                {
+                    "op": "tree",
+                    "hwnd": int(hwnd),
+                    "filter": str(filter_text or ""),
+                    "max_nodes": max(1, min(150, int(max_elements))),
+                    "max_depth": 10,
+                    "interactive_only": True,
+                }
+            )
+            if int(uia_retry.get("content_count", 0)) > int(uia_res.get("content_count", 0)):
+                uia_res = uia_retry
     raw_nodes = uia_res.get("nodes") or []
     if isinstance(raw_nodes, dict):
         raw_nodes = [raw_nodes]
@@ -2263,6 +2378,12 @@ TOOLS: list[dict[str, Any]] = [
                 "filter": {"type": "string", "default": "", "description": "Optional substring to filter tagged elements."},
                 "max_elements": {"type": "integer", "default": 60},
                 "annotate": {"type": "boolean", "default": True, "description": "Draw [1..N] Set-of-Mark badges on screenshot."},
+                "zoom_region": {
+                    "type": "array",
+                    "items": {"type": "number"},
+                    "description": "Optional [x1, y1, x2, y2] crop to inspect dense UI at crisp native resolution.",
+                },
+                "coord_space": {"type": "string", "enum": ["image", "screen"], "default": "image"},
             },
         },
     },
@@ -2686,6 +2807,8 @@ def _handle_tool_call_unlocked(name: str, args: dict[str, Any]) -> list[dict[str
             max_elements=int(args.get("max_elements", 60)),
             filter_text=str(args.get("filter", "")),
             annotate=bool(args.get("annotate", True)),
+            zoom_region=args.get("zoom_region"),
+            coord_space=str(args.get("coord_space", "image")),
         )
         return [
             {"type": "text", "text": json.dumps(meta, ensure_ascii=False)},

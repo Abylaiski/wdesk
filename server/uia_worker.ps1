@@ -307,6 +307,40 @@ function Collect-CachedSubtree {
     }
 }
 
+function Merge-AdjacentTextRuns {
+    param([System.Collections.Generic.List[object]]$Nodes)
+    if ($null -eq $Nodes -or $Nodes.Count -lt 2) { return $Nodes }
+    $merged = New-Object System.Collections.Generic.List[object]
+    foreach ($n in $Nodes) {
+        if ($merged.Count -gt 0 -and $n.type -eq "Text" -and -not $n.is_password -and -not $n.value) {
+            $prev = $merged[$merged.Count - 1]
+            if ($prev.type -eq "Text" -and -not $prev.is_password -and -not $prev.value) {
+                $dy = [Math]::Abs($n.center[1] - $prev.center[1])
+                $dx = $n.rect[0] - $prev.rect[2]
+                if ($dy -le 8 -and $dx -ge -4 -and $dx -le 14 -and ($prev.name.Length + $n.name.Length + 1) -le 140) {
+                    $joiner = if ($dx -le 1) { "" } else { " " }
+                    $newName = "$($prev.name)$joiner$($n.name)".Trim()
+                    $nl = [Math]::Min($prev.rect[0], $n.rect[0])
+                    $nt = [Math]::Min($prev.rect[1], $n.rect[1])
+                    $nr = [Math]::Max($prev.rect[2], $n.rect[2])
+                    $nb = [Math]::Max($prev.rect[3], $n.rect[3])
+                    $merged[$merged.Count - 1] = [PSCustomObject]@{
+                        type = "Text"
+                        name = $newName
+                        value = ""
+                        is_password = $false
+                        rect = @($nl, $nt, $nr, $nb)
+                        center = @([int][Math]::Round(($nl + $nr) / 2.0), [int][Math]::Round(($nt + $nb) / 2.0))
+                    }
+                    continue
+                }
+            }
+        }
+        $merged.Add($n)
+    }
+    return $merged
+}
+
 function Get-UiaNodes {
     param(
         [long]$Hwnd = 0,
@@ -357,6 +391,9 @@ function Get-UiaNodes {
         if ($results.Count -lt $MaxNodes) {
             Collect-CachedSubtree -StartEl $cachedRoot -ClipRect $clipRect -FilterLower $filterLower -MaxNodes $MaxNodes -MaxDepth ([Math]::Min(8, $MaxDepth)) -InteractiveOnly $InteractiveOnly -IncludeSoftClickable $false -Results $results -SeenKeys $seenKeys -SkipEl $docEl
         }
+
+        # Merge fragmented Chromium/Electron same-line Text word runs into compact lines
+        $results = Merge-AdjacentTextRuns -Nodes $results
 
         # Count real content elements below the window titlebar (top 60px) so titlebar-only windows trigger visual fallback
         $chromeCutoff = $clipRect.Top + 60
