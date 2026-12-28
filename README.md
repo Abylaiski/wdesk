@@ -71,8 +71,7 @@ cd wdesk
 .\install.cmd -Client print         # Print MCP JSON without modifying any files
 ```
 
-> [!TIP]
-> `install.cmd` bypasses Windows PowerShell `Restricted` ExecutionPolicy, skips Microsoft Store Python stubs, installs `Pillow`, enables the `lean` 6-tool profile, and ships built-in MCP `instructions` so even clients without skill folders behave consistently.
+**Tip:** `install.cmd` bypasses Windows PowerShell `Restricted` ExecutionPolicy, skips Microsoft Store Python stubs, installs `Pillow`, enables the `lean` 6-tool profile, and ships built-in MCP `instructions` so even clients without skill folders behave consistently.
 
 </details>
 
