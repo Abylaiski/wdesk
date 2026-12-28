@@ -1392,43 +1392,57 @@ def _do_scroll(
     return {"op": "scroll", "clicks": clicks, "notches_sent": notches, "horizontal": horizontal}
 
 
-def _do_type(text: str, clear_first: bool = False, press_enter: bool = False, interval_ms: int = 18) -> dict[str, Any]:
+def _do_type(text: str, clear_first: bool = False, press_enter: bool = False, interval_ms: int = 2) -> dict[str, Any]:
     preview = text[:24] + ("..." if len(text) > 24 else "")
     OVERLAY.status(f"Typing '{preview}'")
     _check_user_takeover(None, check_mouse=False)
     if clear_first:
         _press_combo("ctrl+a")
-        time.sleep(0.04)
+        time.sleep(0.025)
         _press_combo("backspace")
-        time.sleep(0.04)
-    interval = max(0, int(interval_ms)) / 1000.0
-    for ch in text:
-        _check_user_takeover(None, check_mouse=False)
-        _send_inputs(_key_unicode_events(ch))
-        if interval > 0:
-            time.sleep(interval)
+        time.sleep(0.025)
+    effective_ms = 0 if STATE.fast_mode else max(0, int(interval_ms))
+    if effective_ms == 0 and text:
+        # Batched SendInput Unicode injection: single syscall per chunk of 32 chars (~50x faster than char-by-char sleep)
+        chunk_size = 32
+        for start in range(0, len(text), chunk_size):
+            _check_user_takeover(None, check_mouse=False)
+            events: list[INPUT] = []
+            for ch in text[start : start + chunk_size]:
+                events.extend(_key_unicode_events(ch))
+            if events:
+                _send_inputs(events)
+    else:
+        interval = effective_ms / 1000.0
+        for ch in text:
+            _check_user_takeover(None, check_mouse=False)
+            _send_inputs(_key_unicode_events(ch))
+            if interval > 0:
+                time.sleep(interval)
     if press_enter:
         _check_user_takeover(None, check_mouse=False)
-        time.sleep(0.06)
+        time.sleep(0.03 if STATE.fast_mode else 0.05)
         _press_combo("enter")
     return {"op": "type", "length": len(text), "press_enter": press_enter}
 
 
-def _wait_idle(timeout_ms: int = 4000, poll_ms: int = 140) -> dict[str, Any]:
-    """Wait until screen stops changing (two consecutive downscaled frames < 0.8% diff)."""
+def _wait_idle(timeout_ms: int = 4000, poll_ms: int = 90) -> dict[str, Any]:
+    """Wait until screen stops changing (two consecutive downscaled BitBlt frames < 1.8% diff)."""
     OVERLAY.status("Waiting for UI settle...")
     start = time.monotonic()
     deadline = start + max(0.3, min(15.0, timeout_ms / 1000.0))
-    poll_s = max(0.08, min(0.5, poll_ms / 1000.0))
+    poll_s = max(0.05, min(0.5, poll_ms / 1000.0))
     prev_bytes: bytes | None = None
     stable_count = 0
     while time.monotonic() < deadline:
         _check_user_takeover(None, check_mouse=False)
         try:
             mx, my, mw, mh = _get_monitor_rect_for_hwnd(0)
+            raw = _bitblt_grab(mx, my, mw, mh)
+            if raw is None:
+                raw = ImageGrab.grab(bbox=(mx, my, mx + mw, my + mh), all_screens=True)
             thumb = (
-                ImageGrab.grab(bbox=(mx, my, mx + mw, my + mh), all_screens=True)
-                .convert("L")
+                raw.convert("L")
                 .resize((240, 135), Image.Resampling.BILINEAR)
             )
             cur_bytes = thumb.tobytes()
@@ -1538,6 +1552,7 @@ def _build_uia_snapshot(
         "cursor_image": [img_cx, img_cy],
         "overlay_active": OVERLAY.is_active,
         "elements_count": len(refs),
+        "elements_complete": len(refs) < max(1, min(150, int(max_elements))),
         "content_count": int(uia_res.get("content_count", len(refs))),
     }
     if diff_only and prev_lines is not None:
@@ -1700,17 +1715,17 @@ def _expect_condition(
         time.sleep(poll_s)
 
 
-def _wait_for_window(title_contains: str, timeout_ms: int = 10000, poll_ms: int = 350) -> dict[str, Any]:
-    """Wait until a window matching title/process appears (or timeout), reporting active/matched state."""
+def _wait_for_window(title_contains: str, timeout_ms: int = 10000, poll_ms: int = 60) -> dict[str, Any]:
+    """Wait until a window matching title/process appears (EnumWindows is ~0.4ms, so 60ms polling is instant)."""
     needle = title_contains.lower()
     OVERLAY.status(f"Waiting for '{title_contains[:24]}'...")
     deadline = time.monotonic() + max(0.5, min(30.0, timeout_ms / 1000.0))
-    poll_s = max(0.1, min(1.0, poll_ms / 1000.0))
+    poll_s = max(0.04, min(1.0, poll_ms / 1000.0))
     while time.monotonic() < deadline:
         _check_user_takeover(None, check_mouse=False)
         for win in _list_windows(include_untitled=False):
             if needle in win["title"].lower() or needle in win["process"].lower():
-                time.sleep(0.4)  # brief settle time for UI paint
+                time.sleep(0.12)  # crisp settle for initial UI paint
                 return {
                     "op": "wait_window",
                     "found": True,

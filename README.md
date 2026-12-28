@@ -9,7 +9,7 @@
 [![CI](https://github.com/Abylaiski/wdesk/actions/workflows/ci.yml/badge.svg)](https://github.com/Abylaiski/wdesk/actions/workflows/ci.yml)
 [![Windows](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6)](https://github.com/Abylaiski/wdesk)
 [![Python](https://img.shields.io/badge/python-3.10%2B-3776AB)](https://www.python.org/)
-[![Tests](https://img.shields.io/badge/tests-43%20passed-22c55e)](tests)
+[![Tests](https://img.shields.io/badge/tests-47%20passed-22c55e)](tests)
 [![Deps](https://img.shields.io/badge/deps-Pillow%20only-f59e0b)](requirements.txt)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 

@@ -75,7 +75,8 @@ function Invoke-WinOcr {
     param(
         [string]$ImagePath,
         [string]$Lang = "auto",
-        [string]$Filter = ""
+        [string]$Filter = "",
+        [bool]$IncludeWords = $false
     )
     if (-not $script:OcrReady) {
         return @{ ok = $false; error = "Windows.Media.Ocr unavailable"; lines = @(); words = @() }
@@ -119,13 +120,15 @@ function Invoke-WinOcr {
                     if (($br.X + $br.Width) -gt $maxX) { $maxX = $br.X + $br.Width }
                     if (($br.Y + $br.Height) -gt $maxY) { $maxY = $br.Y + $br.Height }
 
-                    $wText = $w.Text.Trim()
-                    if ($filterLower.Length -eq 0 -or $wText.ToLowerInvariant().Contains($filterLower)) {
-                        $wordsOut.Add([PSCustomObject]@{
-                            text = $wText
-                            rect = @([int][Math]::Round($br.X), [int][Math]::Round($br.Y), [int][Math]::Round($br.X + $br.Width), [int][Math]::Round($br.Y + $br.Height))
-                            center = @([int][Math]::Round($br.X + $br.Width / 2.0), [int][Math]::Round($br.Y + $br.Height / 2.0))
-                        })
+                    if ($IncludeWords) {
+                        $wText = $w.Text.Trim()
+                        if ($filterLower.Length -eq 0 -or $wText.ToLowerInvariant().Contains($filterLower)) {
+                            $wordsOut.Add([PSCustomObject]@{
+                                text = $wText
+                                rect = @([int][Math]::Round($br.X), [int][Math]::Round($br.Y), [int][Math]::Round($br.X + $br.Width), [int][Math]::Round($br.Y + $br.Height))
+                                center = @([int][Math]::Round($br.X + $br.Width / 2.0), [int][Math]::Round($br.Y + $br.Height / 2.0))
+                            })
+                        }
                     }
                 }
                 if ($maxX -gt $minX -and $maxY -gt $minY) {
@@ -456,7 +459,8 @@ while ($true) {
             $imgPath = [string]$req.image_path
             $lang = if ($req.lang) { [string]$req.lang } else { "auto" }
             $filter = if ($req.filter) { [string]$req.filter } else { "" }
-            $res = Invoke-WinOcr -ImagePath $imgPath -Lang $lang -Filter $filter
+            $incWords = if ($null -ne $req.include_words) { [bool]$req.include_words } else { $false }
+            $res = Invoke-WinOcr -ImagePath $imgPath -Lang $lang -Filter $filter -IncludeWords $incWords
             Write-Output ($res | ConvertTo-Json -Depth 5 -Compress)
         }
         elseif ($op -eq "pattern") {
