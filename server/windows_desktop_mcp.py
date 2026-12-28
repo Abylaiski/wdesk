@@ -1470,7 +1470,7 @@ def _do_scroll(
     return {"op": "scroll", "clicks": clicks, "notches_sent": notches, "horizontal": horizontal}
 
 
-def _do_type(text: str, clear_first: bool = False, press_enter: bool = False, interval_ms: int = 2) -> dict[str, Any]:
+def _do_type(text: str, clear_first: bool = False, press_enter: bool = False, interval_ms: int = 16) -> dict[str, Any]:
     preview = text[:24] + ("..." if len(text) > 24 else "")
     OVERLAY.status(f"Typing '{preview}'")
     _check_user_takeover(None, check_mouse=False)

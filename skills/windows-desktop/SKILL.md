@@ -1,9 +1,9 @@
 ---
 name: windows-desktop
-description: Visual-first Windows desktop control (v6.2): tiered UIA CacheRequest (+ delta diffs) -> Windows.Media.Ocr -> screenshot perception, Text-First desktop_batch with UIA Control Patterns, dry_run, snapshot_id/popup/expect guards, US-HKL scan-code SendInput, click-through visual annotations (desktop_annotate), hybrid RAWINPUT + Esc takeover, non-MCP desktop_confirm gate, and lean 6-tool MCP + fast CLI (wdesk). Use whenever the user asks to control Windows apps or their PC in real time.
+description: Visual-first Windows desktop control (v6.3): tiered UIA CacheRequest (+ delta diffs) -> Windows.Media.Ocr -> screenshot perception, Text-First desktop_batch with UIA Control Patterns, dry_run, snapshot_id/popup/expect guards, US-HKL scan-code SendInput, click-through visual annotations (desktop_annotate), hybrid RAWINPUT + Esc takeover, non-MCP desktop_confirm gate, and lean 6-tool MCP + fast CLI (wdesk). Use whenever the user asks to control Windows apps or their PC in real time.
 ---
 
-# Windows Desktop Control (`wdesk` v6.2)
+# Windows Desktop Control (`wdesk` v6.3)
 
 Use this skill whenever the user wants you to control their Windows PC in real time or visually guide them on screen.
 

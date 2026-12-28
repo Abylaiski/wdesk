@@ -33,9 +33,11 @@ class WdeskV63PerfTests(unittest.TestCase):
         sig = inspect.signature(mcp._wait_for_window)
         self.assertLessEqual(sig.parameters["poll_ms"].default, 80)
 
-    def test_do_type_uses_low_interval_default(self) -> None:
+    def test_do_type_uses_safe_interval_default(self) -> None:
         sig = inspect.signature(mcp._do_type)
-        self.assertLessEqual(sig.parameters["interval_ms"].default, 5)
+        # 16ms = 1 frame @ 60Hz, prevents Win11 WinUI 3 VK_PACKET coalescing under timeBeginPeriod(1)
+        self.assertGreaterEqual(sig.parameters["interval_ms"].default, 12)
+        self.assertLessEqual(sig.parameters["interval_ms"].default, 18)
 
     def test_build_uia_snapshot_reports_elements_complete(self) -> None:
         fake_uia = {

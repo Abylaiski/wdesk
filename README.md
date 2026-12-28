@@ -29,7 +29,7 @@
 
 <br/>
 
-<img src="assets/demo.gif" alt="wdesk live demo: click-through overlay, UIA highlights, batched clicks, and Unicode typing" width="840" />
+<img src="assets/demo.gif" alt="Live Windows 11 recording: wdesk orchestrating Calculator via 9 ms UIA refs, click-through annotations, and bilingual EN/RU Unicode input in Notepad" width="840" />
 
 </div>
 
@@ -100,7 +100,7 @@ Most desktop MCP servers take a full-screen screenshot after every click, break 
 | Pillar | What `wdesk` does |
 |---|---|
 | **Tiered Perception Cascade** | Defaults to `return_mode="uia"` (`CacheRequest` single-pass + `diff_only` delta snapshots cutting tokens by 50–70%), merges Chromium/Electron `Text` word-runs, reports `elements_complete`, and auto-cascades to local `Windows.Media.Ocr` → screenshot only when needed. |
-| **Zero-Mouse Patterns & Batched Input** | Executes native UIA `InvokePattern`, `ValuePattern`, and `TogglePattern` without moving the cursor; batches Unicode `SendInput` (up to 60× faster in `fast: true` mode); supports `drag`, `click_menu_path`, `dry_run`, and `zoom_region` for dense UIs. |
+| **Zero-Mouse Patterns & Batched Input** | Executes native UIA `InvokePattern`, `ValuePattern`, and `TogglePattern` without moving the cursor; supports batched Unicode `SendInput` in `fast: true` mode, WinUI-safe default pacing, `drag`, `click_menu_path`, `dry_run`, and `zoom_region` for dense UIs. |
 | **Layout-Independent & DPI-Aware** | Uses US-QWERTY hardware scan codes (`MapVirtualKeyExW` + `KEYEVENTF_SCANCODE`) + `KEYEVENTF_UNICODE` so shortcuts work identically on Cyrillic, CJK, AZERTY, and Dvorak layouts under Per-Monitor DPI Awareness V2. |
 | **Host Deadlock & Human Takeover Guards** | Auto-excludes launching Electron/IDE host PIDs (`CreateToolhelp32Snapshot`, zero `psutil`) to prevent stdio deadlocks; aborts immediately on physical mouse movement (`RAWINPUT` `hDevice != NULL`) or `Esc`. |
 | **Click-Through Visual Guidance** | `desktop_annotate` draws highlight boxes, circles, and callout captions across all monitors by `ref`, `text`, or `rect` — excluded from screen capture (`WDA_EXCLUDEFROMCAPTURE`). |
@@ -170,7 +170,7 @@ Desktop agents read untrusted text from web pages, emails, and PDFs. `wdesk` enf
 3. **Non-MCP Human Gate (`desktop_confirm`) + `RAWINPUT` Kill-Switch**: Opens a native topmost Win32 Yes/No dialog (default **No**) under `DESKTOP_LOCK` so synthetic MCP calls cannot self-approve sensitive actions. Moving the physical mouse or pressing `Esc` aborts execution immediately.
 
 <p align="center">
-  <img src="assets/injection-guard-demo.gif" alt="wdesk 3-layer prompt-injection defense pipeline" width="840" />
+  <img src="assets/injection-guard-demo.gif" alt="Live Windows 11 recording: wdesk 3-layer prompt-injection defense stripping hidden Unicode bidi/tags, blocking keepassxc.exe via AppPolicy, and gating file deletion with native Win32 desktop_confirm" width="840" />
 </p>
 
 ---
