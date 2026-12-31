@@ -238,6 +238,7 @@ function Copy-RuntimeBundle {
         "$TargetDir\cli", `
         "$TargetDir\agents", `
         "$TargetDir\rules", `
+        "$TargetDir\assets", `
         "$TargetDir\skills\windows-desktop\references" -Force | Out-Null
 
     Copy-Item (Join-Path $repoRoot "plugin.json") "$TargetDir\" -Force
@@ -256,6 +257,10 @@ function Copy-RuntimeBundle {
     Copy-Item (Join-Path $repoRoot "rules\AGENTS.md") "$TargetDir\rules\" -Force
     Copy-Item (Join-Path $repoRoot "skills\windows-desktop\SKILL.md") "$TargetDir\skills\windows-desktop\" -Force
     Copy-Item (Join-Path $repoRoot "skills\windows-desktop\references\windows_internals.md") "$TargetDir\skills\windows-desktop\references\" -Force
+    $logoSrc = Join-Path $repoRoot "assets\logo.svg"
+    if (Test-Path $logoSrc) {
+        Copy-Item $logoSrc "$TargetDir\assets\" -Force
+    }
 }
 
 function Copy-SkillTo {
