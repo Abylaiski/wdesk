@@ -12,7 +12,7 @@
   <a href="https://github.com/Abylaiski/wdesk/releases/latest"><img src="https://img.shields.io/github/v/release/Abylaiski/wdesk?style=flat-square&color=2563eb&label=Release" alt="Latest Release" /></a>
   <img src="https://img.shields.io/badge/Windows-10%20%2F%2011-0078D6?style=flat-square&logo=windows&logoColor=white" alt="Windows 10/11" />
   <img src="https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.10+" />
-  <a href="tests"><img src="https://img.shields.io/badge/Tests-50%20passed-22c55e?style=flat-square" alt="50 tests passed" /></a>
+  <a href="tests"><img src="https://img.shields.io/badge/Tests-57%20passed-22c55e?style=flat-square" alt="57 tests passed" /></a>
   <a href="requirements.txt"><img src="https://img.shields.io/badge/Deps-Pillow%20only-f59e0b?style=flat-square" alt="Pillow only" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-10b981?style=flat-square" alt="MIT License" /></a>
 </p>
@@ -181,8 +181,8 @@ Desktop agents read untrusted text from web pages, emails, and PDFs. `wdesk` enf
 
 | Core Tool (`lean` profile) | Purpose |
 |---|---|
-| `desktop_batch` | Multi-step execution (`focus`, `launch`, `click_ref`, `type_ref`, `invoke_ref`, `set_value_ref`, `toggle_ref`, `click_text`, `click_menu_path`, `click`, `drag`, `scroll`, `type`, `key`, `wait_window`, `wait_idle`, `expect`, `annotate`, `clipboard_set`) with `snapshot_id`, `diff_only`, `fast`, `dry_run`, and `RAWINPUT` + `Esc` abort. |
-| `desktop_observe` | Set-of-Mark screenshot with `[1..N]` UIA/OCR tags, element index, and optional `zoom_region` for native-resolution inspection of dense UIs. |
+| `desktop_batch` | Multi-step execution (`focus`, `launch`, `minimize`, `maximize`, `restore`, `click_ref`, `type_ref`, `invoke_ref`, `set_value_ref`, `toggle_ref`, `click_text`, `click_menu_path`, `click`, `drag`, `scroll`, `type`, `key`, `wait_window`, `wait_idle`, `expect`, `annotate`, `clipboard_set`) with `snapshot_id`, `diff_only`, `fast`, `dry_run`, no-change loop breaker, stuck-modifier cleanup, and `RAWINPUT` + `Esc` abort. |
+| `desktop_observe` | Set-of-Mark screenshot with `[1..N]` UIA/OCR tags, element index, optional `zoom_region` for native-resolution inspection, and `window_only=True` (`PrintWindow`) for covered/background windows. |
 | `desktop_annotate` | Draw click-through highlight boxes, circles, and floating captions by `ref`, `text` (UIA → OCR), `rect`, or `(x, y)`. |
 | `desktop_confirm` | Native topmost Win32 Yes/No confirmation gate (default **No**) held under `DESKTOP_LOCK`. |
 | `desktop_list_windows` | Fast `EnumWindows` enumeration of visible top-level windows and process names. |

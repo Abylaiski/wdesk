@@ -2,6 +2,16 @@
 
 All notable changes to `wdesk` are documented here.
 
+## [Unreleased — 6.4.0 Upgrades] - 2026-12-31
+### Added
+- **Unchanged-Window UIA Cache (`unchanged_cache`)**: Fingerprints `(hwnd, rect, title, filter, max_elements, BitBlt patch hash)` with a `0.65s` TTL to return repeated unchanged read-only UIA queries instantly with zero PowerShell round-trip; automatically invalidated after any input action in `desktop_batch`.
+- **Covered-Window Capture (`window_only=True` via Win32 `PrintWindow`)**: Added `_capture_window_printwindow(hwnd)` (`PW_RENDERFULLCONTENT`) to `desktop_observe` so agents can inspect covered/background windows without stealing focus.
+- **Window State Batch Ops**: Added `minimize`, `maximize`, and `restore` operations to `desktop_batch` (policy-checked via `AppPolicy`).
+- **No-Change Loop Circuit Breaker**: Tracks consecutive post-batch semantic snapshots; emits `loop_warning: true`, `no_change_streak`, and a recovery `hint` after 3 unchanged batches so agents break out of blind retry loops.
+- **Stuck-Modifier Cleanup**: `_release_stuck_modifiers()` checks `GetAsyncKeyState` and sends `KEYEVENTF_KEYUP` for any held `Ctrl`/`Shift`/`Alt`/`Win` keys on abort, policy refusal, or unexpected error.
+- **Opt-In Redacted JSONL Audit Log**: Set `WINDOWS_DESKTOP_AUDIT_LOG=<path>` to log tool calls, statuses, and durations with automatic redaction of typed `text` and secret-like fields.
+- **57/57 Passing Tests**: Added `tests/test_v64_competitor_upgrades.py`.
+
 ## [6.3.0] - 2026-12-28
 ### Added
 - **Universal Zero-API Auto-Installer (`install.ps1` + `bootstrap.ps1`)**: One-line zero-clone Windows installer (`irm https://raw.githubusercontent.com/Abylaiski/wdesk/main/bootstrap.ps1 | iex`) that installs a stable `%LOCALAPPDATA%\wdesk` runtime, adds `wdesk` to `PATH`, and auto-configures **Antigravity, Claude Code, Claude Desktop, Codex, Cursor, OpenCode, and Windsurf** with MCP + Skills + portable subagents.

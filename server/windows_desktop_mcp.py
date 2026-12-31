@@ -949,11 +949,20 @@ class DesktopState:
         os.makedirs(self.temp_dir, exist_ok=True)
         self.refs: dict[int, dict[str, Any]] = {}
         self.prev_elements_by_hwnd: dict[int, list[str]] = {}
+        self.uia_cache: dict[int, tuple[tuple[Any, ...], float, dict[str, Any], dict[int, dict[str, Any]]]] = {}
+        self.last_post_snap_sig: str = ""
+        self.no_change_streak: int = 0
         self.snapshot_id: int = 0
         self.snapshot_hwnd: int = 0
         self.last_agent_cursor: tuple[int, int] | None = None
         self.last_send_input_blocked: bool = False
         self.fast_mode: bool = False
+
+    def invalidate_uia_cache(self, hwnd: int = 0) -> None:
+        if hwnd:
+            self.uia_cache.pop(int(hwnd), None)
+        else:
+            self.uia_cache.clear()
 
     def next_snapshot(self, hwnd: int = 0) -> int:
         self.snapshot_id += 1
@@ -1010,6 +1019,81 @@ def _move_mouse_abs(sx: int, sy: int) -> None:
         dwExtraInfo=0,
     )
     _send_inputs([inp])
+
+
+_MODIFIER_VKS = (
+    0xA2, 0xA3,  # VK_LCONTROL, VK_RCONTROL
+    0xA0, 0xA1,  # VK_LSHIFT, VK_RSHIFT
+    0xA4, 0xA5,  # VK_LMENU, VK_RMENU
+    0x5B, 0x5C,  # VK_LWIN, VK_RWIN
+)
+
+
+def _release_stuck_modifiers() -> list[int]:
+    """Release any modifier keys left held down after an abort or error (Windows-MCP safety pattern)."""
+    released: list[int] = []
+    if os.name != "nt":
+        return released
+    events: list[INPUT] = []
+    for vk in _MODIFIER_VKS:
+        try:
+            if user32.GetAsyncKeyState(vk) & 0x8000:
+                events.append(_key_vk_event(vk, True))
+                released.append(vk)
+        except Exception:
+            pass
+    if events:
+        try:
+            _send_inputs(events)
+        except Exception:
+            pass
+    return released
+
+
+_AUDIT_SENSITIVE_KEYS = ("password", "passwd", "secret", "token", "api_key", "apikey", "credential")
+
+
+def _redact_for_audit(obj: Any) -> Any:
+    """Recursively redact typed text and secret-like fields for opt-in JSONL audit logs."""
+    if isinstance(obj, dict):
+        out: dict[str, Any] = {}
+        op_name = str(obj.get("op", "")).lower()
+        for k, v in obj.items():
+            kl = str(k).lower()
+            if any(sk in kl for sk in _AUDIT_SENSITIVE_KEYS):
+                out[k] = f"<redacted:{len(str(v))} chars>"
+            elif kl == "text" and isinstance(v, str) and v and (op_name in ("type", "type_ref", "set_value_ref", "clipboard_set") or len(v) > 0):
+                out[k] = f"<redacted:{len(v)} chars>"
+            else:
+                out[k] = _redact_for_audit(v)
+        return out
+    if isinstance(obj, list):
+        return [_redact_for_audit(x) for x in obj]
+    return obj
+
+
+def _write_audit_log(tool_name: str, args: dict[str, Any], status: str, duration_ms: float, error: str = "") -> None:
+    """Opt-in redacted JSONL audit trail controlled by WINDOWS_DESKTOP_AUDIT_LOG env var."""
+    log_path = os.environ.get("WINDOWS_DESKTOP_AUDIT_LOG", "").strip()
+    if not log_path:
+        return
+    try:
+        parent = os.path.dirname(os.path.abspath(log_path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        entry: dict[str, Any] = {
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "tool": tool_name,
+            "status": status,
+            "duration_ms": round(float(duration_ms), 2),
+            "args": _redact_for_audit(args),
+        }
+        if error:
+            entry["error"] = error[:240]
+        with open(log_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
 
 
 def _is_escape_pressed() -> bool:
@@ -1222,6 +1306,33 @@ def _list_windows(include_untitled: bool = False) -> list[dict[str, Any]]:
 
     user32.EnumWindows(enum_cb, 0)
     return windows
+
+
+def _set_window_state(state: str, hwnd: int | None = None, title_contains: str | None = None) -> dict[str, Any]:
+    """Minimize, maximize, or restore a window via Win32 ShowWindow (Windows-MCP #693 pattern)."""
+    sw_map = {"minimize": 6, "maximize": 3, "restore": 9}
+    state_l = (state or "").strip().lower()
+    if state_l not in sw_map:
+        raise ValueError(f"Unsupported window state: {state!r}")
+    target_hwnd = int(hwnd) if hwnd else 0
+    if not target_hwnd and title_contains:
+        needle = title_contains.lower()
+        for w in _list_windows(include_untitled=False):
+            if needle in w["title"].lower() or needle in w["process"].lower():
+                target_hwnd = int(w["hwnd"])
+                break
+    if not target_hwnd:
+        target_hwnd = int(user32.GetForegroundWindow() or 0)
+    if not target_hwnd:
+        raise ValueError(f"Window not found (hwnd={hwnd}, title_contains={title_contains!r})")
+    proc = _get_window_process(target_hwnd)
+    title = _get_window_title(target_hwnd)
+    allowed, reason = POLICY.check_input_allowed(proc, title)
+    if not allowed:
+        raise PolicyRefusedError(reason)
+    user32.ShowWindow(target_hwnd, sw_map[state_l])
+    STATE.invalidate_uia_cache(target_hwnd)
+    return {"op": state_l, "hwnd": target_hwnd, "title": title, "process": proc}
 
 
 def _focus_window(hwnd: int | None = None, title_contains: str | None = None) -> dict[str, Any]:
@@ -1539,14 +1650,44 @@ def _wait_idle(timeout_ms: int = 4000, poll_ms: int = 90) -> dict[str, Any]:
     return {"op": "wait_idle", "settled": False, "elapsed_ms": int((time.monotonic() - start) * 1000)}
 
 
+def _window_uia_signature(hwnd: int, filter_text: str, max_elements: int) -> tuple[Any, ...] | None:
+    """Fast lightweight signature for unchanged-window UIA caching (cua-driver #11618 pattern)."""
+    if not hwnd or os.name != "nt":
+        return None
+    rc = RECT()
+    if not user32.GetWindowRect(hwnd, ctypes.byref(rc)):
+        return None
+    w = int(rc.right - rc.left)
+    h = int(rc.bottom - rc.top)
+    title = _get_window_title(hwnd)
+    cx = int(rc.left + w // 2)
+    cy = int(rc.top + h // 2)
+    patch = _sample_patch(cx, cy, radius=16) or b""
+    return (int(hwnd), int(rc.left), int(rc.top), w, h, title, str(filter_text or ""), int(max_elements), hash(patch))
+
+
 def _build_uia_snapshot(
     hwnd: int = 0,
     max_elements: int = 90,
     filter_text: str = "",
     diff_only: bool = False,
+    use_cache: bool = True,
+    cache_ttl_sec: float = 0.65,
 ) -> dict[str, Any]:
-    """Fast Text-First UIA observation (NO screenshot image offload -> eliminates 2nd LLM read_file turn!)."""
+    """Fast Text-First UIA observation with unchanged-window cache (NO screenshot image offload)."""
     target_hwnd = int(hwnd or 0) or int(user32.GetForegroundWindow() or 0)
+    if use_cache and target_hwnd and not diff_only:
+        cached = STATE.uia_cache.get(target_hwnd)
+        if cached is not None:
+            sig_prev, ts_prev, snap_prev, refs_prev = cached
+            if (time.monotonic() - ts_prev) <= cache_ttl_sec:
+                sig_now = _window_uia_signature(target_hwnd, filter_text, max_elements)
+                if sig_now is not None and sig_now == sig_prev:
+                    STATE.refs = {k: dict(v) for k, v in refs_prev.items()}
+                    out_cached = dict(snap_prev)
+                    out_cached["snapshot_id"] = STATE.next_snapshot(target_hwnd)
+                    out_cached["uia_mode"] = "unchanged_cache"
+                    return out_cached
     if _is_self_host_hwnd(target_hwnd):
         uia_res: dict[str, Any] = {"mode": "host_self_excluded", "content_count": 0, "nodes": []}
     else:
@@ -1652,6 +1793,10 @@ def _build_uia_snapshot(
         out["unchanged_count"] = max(0, len(compact_lines) - len(added))
     else:
         out["elements"] = compact_lines
+    if target_hwnd and not diff_only and uia_res.get("mode") != "host_self_excluded":
+        sig_store = _window_uia_signature(target_hwnd, filter_text, max_elements)
+        if sig_store is not None:
+            STATE.uia_cache[target_hwnd] = (sig_store, time.monotonic(), dict(out), {k: dict(v) for k, v in refs.items()})
     return out
 
 
@@ -1910,6 +2055,60 @@ def _draw_som_tags(img: Image.Image, refs: dict[int, dict[str, Any]]) -> Image.I
     return out
 
 
+def _capture_window_printwindow(hwnd: int) -> tuple[Image.Image | None, tuple[int, int, int, int] | None]:
+    """Capture a single window via Win32 PrintWindow even when covered by other windows (Windows-MCP #692)."""
+    if not hwnd or os.name != "nt":
+        return None, None
+    rc = RECT()
+    if not user32.GetWindowRect(hwnd, ctypes.byref(rc)):
+        return None, None
+    w = int(rc.right - rc.left)
+    h = int(rc.bottom - rc.top)
+    if w <= 1 or h <= 1:
+        return None, None
+    hdc_win = user32.GetWindowDC(hwnd)
+    if not hdc_win:
+        return None, None
+    memdc = 0
+    hbmp = 0
+    old_obj = 0
+    try:
+        memdc = gdi32.CreateCompatibleDC(hdc_win)
+        hbmp = gdi32.CreateCompatibleBitmap(hdc_win, w, h)
+        if not memdc or not hbmp:
+            return None, None
+        old_obj = gdi32.SelectObject(memdc, hbmp)
+        PW_RENDERFULLCONTENT = 0x00000002
+        ok = bool(user32.PrintWindow(hwnd, memdc, PW_RENDERFULLCONTENT))
+        if not ok:
+            ok = bool(user32.PrintWindow(hwnd, memdc, 0))
+        if not ok:
+            return None, None
+        bmi = BITMAPINFOHEADER()
+        bmi.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+        bmi.biWidth = w
+        bmi.biHeight = -h  # top-down DIB
+        bmi.biPlanes = 1
+        bmi.biBitCount = 32
+        bmi.biCompression = 0  # BI_RGB
+        buf = ctypes.create_string_buffer(w * h * 4)
+        rows = gdi32.GetDIBits(memdc, hbmp, 0, h, buf, ctypes.byref(bmi), 0)
+        if rows != h:
+            return None, None
+        img = Image.frombuffer("RGBA", (w, h), buf.raw, "raw", "BGRA", 0, 1).convert("RGB")
+        return img, (int(rc.left), int(rc.top), w, h)
+    except Exception:
+        return None, None
+    finally:
+        if old_obj and memdc:
+            gdi32.SelectObject(memdc, old_obj)
+        if hbmp:
+            gdi32.DeleteObject(hbmp)
+        if memdc:
+            gdi32.DeleteDC(memdc)
+        user32.ReleaseDC(hwnd, hdc_win)
+
+
 def _capture_screenshot(
     max_width: int = 1280,
     quality: int = 80,
@@ -1917,8 +2116,20 @@ def _capture_screenshot(
     all_screens: bool = False,
     region: list[int] | None = None,
     som_refs: dict[int, dict[str, Any]] | None = None,
+    window_hwnd: int = 0,
 ) -> tuple[dict[str, Any], str]:
-    if region and len(region) == 4:
+    pw_used = False
+    if window_hwnd:
+        pw_img, pw_rect = _capture_window_printwindow(int(window_hwnd))
+        if pw_img is not None and pw_rect is not None:
+            img = pw_img
+            origin_x, origin_y, screen_w, screen_h = pw_rect
+            pw_used = True
+        else:
+            img = ImageGrab.grab(all_screens=False)
+            origin_x, origin_y = 0, 0
+            screen_w, screen_h = img.size
+    elif region and len(region) == 4:
         bbox = tuple(int(v) for v in region)
         img = ImageGrab.grab(bbox=bbox, all_screens=True)
         origin_x, origin_y = bbox[0], bbox[1]
@@ -1984,6 +2195,9 @@ def _capture_screenshot(
         "active_window": _get_active_window_info(),
         "saved_path": latest_path,
     }
+    if pw_used:
+        meta["capture_mode"] = "print_window"
+        meta["window_hwnd"] = int(window_hwnd)
     return meta, b64
 
 
@@ -2383,6 +2597,7 @@ TOOLS: list[dict[str, Any]] = [
                     "items": {"type": "number"},
                     "description": "Optional [x1, y1, x2, y2] crop to inspect dense UI at crisp native resolution.",
                 },
+                "window_only": {"type": "boolean", "default": False, "description": "Capture only the target hwnd via Win32 PrintWindow (works even when covered)."},
                 "coord_space": {"type": "string", "enum": ["image", "screen"], "default": "image"},
             },
         },
@@ -2406,8 +2621,9 @@ TOOLS: list[dict[str, Any]] = [
                             "op": {
                                 "type": "string",
                                 "enum": [
-                                    "focus", "launch", "click_ref", "type_ref", "invoke_ref",
-                                    "set_value_ref", "toggle_ref", "click_text",
+                                    "focus", "launch", "minimize", "maximize", "restore",
+                                    "click_ref", "type_ref", "invoke_ref",
+                                    "set_value_ref", "toggle_ref", "click_text", "click_menu_path",
                                     "click", "move", "drag", "scroll", "type", "key", "wait",
                                     "wait_window", "wait_idle", "expect", "annotate", "clipboard_set",
                                 ],
@@ -2764,15 +2980,26 @@ def _with_optional_screenshot(
 
 
 def handle_tool_call(name: str, args: dict[str, Any]) -> list[dict[str, Any]]:
+    t0 = time.monotonic()
     with DESKTOP_LOCK:
         try:
-            return _handle_tool_call_unlocked(name, args)
+            res = _handle_tool_call_unlocked(name, args)
+            _write_audit_log(name, args, "ok", (time.monotonic() - t0) * 1000.0)
+            return res
         except UserAbortError as exc:
+            _release_stuck_modifiers()
             OVERLAY.hide()
+            _write_audit_log(name, args, "aborted_by_user", (time.monotonic() - t0) * 1000.0, str(exc))
             return [{"type": "text", "text": json.dumps({"ok": False, "status": "aborted_by_user", "reason": str(exc)}, ensure_ascii=False)}]
         except PolicyRefusedError as exc:
+            _release_stuck_modifiers()
             OVERLAY.hide()
+            _write_audit_log(name, args, "refused", (time.monotonic() - t0) * 1000.0, str(exc))
             return [{"type": "text", "text": json.dumps({"ok": False, "status": "refused", "reason": str(exc)}, ensure_ascii=False)}]
+        except Exception as exc:
+            _release_stuck_modifiers()
+            _write_audit_log(name, args, "error", (time.monotonic() - t0) * 1000.0, str(exc))
+            raise
 
 
 def _handle_tool_call_unlocked(name: str, args: dict[str, Any]) -> list[dict[str, Any]]:
@@ -2802,14 +3029,22 @@ def _handle_tool_call_unlocked(name: str, args: dict[str, Any]) -> list[dict[str
         return [{"type": "text", "text": json.dumps(res, ensure_ascii=False)}]
 
     if name == "desktop_observe":
-        meta, b64 = _observe_desktop(
-            hwnd=int(args.get("hwnd", 0)),
-            max_elements=int(args.get("max_elements", 60)),
-            filter_text=str(args.get("filter", "")),
-            annotate=bool(args.get("annotate", True)),
-            zoom_region=args.get("zoom_region"),
-            coord_space=str(args.get("coord_space", "image")),
-        )
+        if bool(args.get("window_only", False)) and int(args.get("hwnd", 0)):
+            meta, b64 = _capture_screenshot(
+                window_hwnd=int(args["hwnd"]),
+                max_width=1280,
+                quality=82,
+                grid=False,
+            )
+        else:
+            meta, b64 = _observe_desktop(
+                hwnd=int(args.get("hwnd", 0)),
+                max_elements=int(args.get("max_elements", 60)),
+                filter_text=str(args.get("filter", "")),
+                annotate=bool(args.get("annotate", True)),
+                zoom_region=args.get("zoom_region"),
+                coord_space=str(args.get("coord_space", "image")),
+            )
         return [
             {"type": "text", "text": json.dumps(meta, ensure_ascii=False)},
             {"type": "image", "data": b64, "mimeType": "image/jpeg"},
@@ -2948,6 +3183,14 @@ def _handle_tool_call_unlocked(name: str, args: dict[str, Any]) -> list[dict[str
                     f_res = _focus_window(hwnd=act.get("hwnd"), title_contains=act.get("title_contains"))
                     expected_hwnd = int(f_res.get("focused_hwnd", 0))
                     results.append(f_res)
+                elif op in ("minimize", "maximize", "restore"):
+                    OVERLAY.status(f"{op.capitalize()} window")
+                    ws_res = _set_window_state(op, hwnd=act.get("hwnd"), title_contains=act.get("title_contains"))
+                    if op == "minimize":
+                        expected_hwnd = 0
+                    elif op in ("maximize", "restore"):
+                        expected_hwnd = int(ws_res.get("hwnd", expected_hwnd))
+                    results.append(ws_res)
                 elif op == "launch":
                     target = str(act["target"])
                     base_name = os.path.basename(target.strip().strip('"'))
@@ -3163,6 +3406,7 @@ def _handle_tool_call_unlocked(name: str, args: dict[str, Any]) -> list[dict[str
                 else:
                     raise ValueError(f"Unknown batch op at index {idx}: {op!r}")
         except UserAbortError as exc:
+            _release_stuck_modifiers()
             OVERLAY.hide()
             return [{
                 "type": "text",
@@ -3175,6 +3419,7 @@ def _handle_tool_call_unlocked(name: str, args: dict[str, Any]) -> list[dict[str
                 }, ensure_ascii=False),
             }]
         except PolicyRefusedError as exc:
+            _release_stuck_modifiers()
             OVERLAY.hide()
             return [{
                 "type": "text",
@@ -3188,6 +3433,9 @@ def _handle_tool_call_unlocked(name: str, args: dict[str, Any]) -> list[dict[str
             }]
         finally:
             STATE.fast_mode = False
+            # Invalidate UIA cache whenever input actions may have mutated window state
+            if any(str(a.get("op", "")).lower() in INPUT_OPS for a in actions):
+                STATE.invalidate_uia_cache()
 
         if not bool(args.get("keep_overlay", True)) or batch_status in ("halted_popup", "refused", "unverified"):
             OVERLAY.hide()
@@ -3224,7 +3472,25 @@ def _handle_tool_call_unlocked(name: str, args: dict[str, Any]) -> list[dict[str
             time.sleep(delay_ms / 1000.0)
 
         if mode == "uia":
-            snap = _build_uia_snapshot(diff_only=diff_only)
+            snap = _build_uia_snapshot(diff_only=diff_only, use_cache=False)
+            # No-change loop circuit breaker (dsh-computer-use-win pattern)
+            has_input_ops = any(str(a.get("op", "")).lower() in INPUT_OPS for a in actions)
+            if has_input_ops and not dry_run:
+                aw = snap.get("active_window") or {}
+                elems_list = snap.get("elements") or snap.get("added") or []
+                snap_sig = f"{aw.get('hwnd', 0)}|{aw.get('title', '')}|{hash(tuple(elems_list[:40]))}"
+                if snap_sig == STATE.last_post_snap_sig:
+                    STATE.no_change_streak += 1
+                else:
+                    STATE.no_change_streak = 0
+                STATE.last_post_snap_sig = snap_sig
+                if STATE.no_change_streak >= 3:
+                    base_payload["loop_warning"] = True
+                    base_payload["no_change_streak"] = STATE.no_change_streak
+                    base_payload["hint"] = (
+                        f"UI did not change after {STATE.no_change_streak} consecutive batches. "
+                        "Try a different strategy (focus, click_ref, ocr, observe, or zoom_region)."
+                    )
             # Only trust UIA alone when it found real content elements below the titlebar (>= 5)
             if snap.get("content_count", 0) >= 5:
                 base_payload["uia"] = snap
